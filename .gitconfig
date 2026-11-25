@@ -19,7 +19,7 @@
 [rebase]
 	autosquash = true
 [status]
-	submodulesummary = 1
+	submodulesummary = false
 [diff]
 	submodule = log
 
