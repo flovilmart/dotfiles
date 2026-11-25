@@ -9,7 +9,8 @@
  * - Tool `spawn_agent`      — the model can dispatch an agent into a pane.
  * - Command `/agent <name> <task>` — launch one directly.
  * - Command `/agents` / Ctrl+Shift+A — overlay listing active agent panes;
- *   Enter focuses the pane.
+ *   Enter focuses the pane. It also lists the background agents of the
+ *   `background-agents` extension; Enter on one jumps into its live transcript.
  *
  * Agent definitions and their resolved model/tools come from the shared
  * `../lib/agents.ts` loader, so model aliases, `inherit`, and Claude tool
@@ -173,6 +174,21 @@ async function launchAgent(
 	return blockId;
 }
 
+/** What `background-agents` answers to `bg-agents:list`. Declared here so the two extensions stay independent. */
+interface BackgroundJob {
+	id: string;
+	label: string;
+	status: "running" | "completed" | "failed" | "cancelled";
+	describe(): string;
+}
+
+/** Ask `background-agents` for its jobs. It replies synchronously through the event bus; no reply means none. */
+function backgroundJobs(pi: ExtensionAPI): BackgroundJob[] {
+	let jobs: BackgroundJob[] = [];
+	pi.events.emit("bg-agents:list", { reply: (list: BackgroundJob[]) => (jobs = list) });
+	return jobs;
+}
+
 function formatAge(ms: number): string {
 	const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
 	if (s < 60) return `${s}s`;
@@ -189,12 +205,13 @@ function updateStatus(ctx: ExtensionContext): void {
 
 async function showAgentsOverlay(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
 	const rc = rexContext();
-	if (launched.length === 0) {
+	const background = [...backgroundJobs(pi)].sort((a, b) => Number(b.status === "running") - Number(a.status === "running"));
+	if (launched.length === 0 && background.length === 0) {
 		ctx.ui.notify("No agents launched yet. Use /agent <name> <task> or the spawn_agent tool.", "info");
 		return;
 	}
 
-	const alive = rc ? await livingBlocks(pi, rc.session) : new Set<string>();
+	const alive = rc && launched.length > 0 ? await livingBlocks(pi, rc.session) : new Set<string>();
 	const items: SelectItem[] = launched.map((a, i) => {
 		const running = a.blockId ? alive.has(a.blockId) : false;
 		const dot = running ? "●" : "○";
@@ -205,6 +222,10 @@ async function showAgentsOverlay(pi: ExtensionAPI, ctx: ExtensionContext): Promi
 			description: `${state} • ${a.model} • ${formatAge(a.startedAt)} • ${a.task.slice(0, 48)}`,
 		};
 	});
+	for (const job of background) {
+		const dot = job.status === "running" ? "●" : job.status === "completed" ? "✓" : job.status === "cancelled" ? "■" : "✗";
+		items.push({ value: `bg:${job.id}`, label: `${dot} ${job.label}`, description: `background • ${job.describe()}` });
+	}
 
 	const result = await ctx.ui.custom<string | null>(
 		(tui, theme, _kb, done) => {
@@ -221,7 +242,7 @@ async function showAgentsOverlay(pi: ExtensionAPI, ctx: ExtensionContext): Promi
 			list.onSelect = (item) => done(item.value);
 			list.onCancel = () => done(null);
 			container.addChild(list);
-			container.addChild(new Text(theme.fg("dim", "↑↓ navigate • enter focus pane • esc close"), 1, 0));
+			container.addChild(new Text(theme.fg("dim", "↑↓ navigate • enter focus pane or jump into a background agent • esc close"), 1, 0));
 			container.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
 			return {
 				render: (w: number) => container.render(w),
@@ -236,6 +257,10 @@ async function showAgentsOverlay(pi: ExtensionAPI, ctx: ExtensionContext): Promi
 	);
 
 	if (result === null) return;
+	if (result.startsWith("bg:")) {
+		pi.events.emit("bg-agents:open", { ctx, id: result.slice(3) });
+		return;
+	}
 	const agent = launched[Number(result)];
 	if (!agent) return;
 	if (!rc) {
@@ -252,9 +277,9 @@ async function showAgentsOverlay(pi: ExtensionAPI, ctx: ExtensionContext): Promi
 
 /**
  * Editor that opens the agents overlay on `left` — but only when the input is
- * empty and at least one agent has been launched. Any other time (text present,
- * or no agents) `left` is ordinary cursor movement, so editing is never
- * disrupted. This mirrors the Claude-Code left-arrow-on-empty gesture.
+ * empty and at least one agent (pane or background) exists. Any other time
+ * (text present, or no agents) `left` is ordinary cursor movement, so editing
+ * is never disrupted. This mirrors the Claude-Code left-arrow-on-empty gesture.
  */
 class LeftArrowAgentsEditor extends CustomEditor {
 	constructor(
@@ -262,12 +287,13 @@ class LeftArrowAgentsEditor extends CustomEditor {
 		theme: ConstructorParameters<typeof CustomEditor>[1],
 		keybindings: ConstructorParameters<typeof CustomEditor>[2],
 		private readonly onLeftOnEmpty: () => void,
+		private readonly hasAgents: () => boolean,
 	) {
 		super(tui, theme, keybindings);
 	}
 
 	handleInput(data: string): void {
-		if (matchesKey(data, "left") && this.getText() === "" && launched.length > 0) {
+		if (matchesKey(data, "left") && this.getText() === "" && this.hasAgents()) {
 			this.onLeftOnEmpty();
 			return;
 		}
@@ -279,9 +305,15 @@ export default function rexAgentsExtension(pi: ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => {
 		ctx.ui.setEditorComponent(
 			(tui, theme, keybindings) =>
-				new LeftArrowAgentsEditor(tui, theme, keybindings, () => {
-					void showAgentsOverlay(pi, ctx);
-				}),
+				new LeftArrowAgentsEditor(
+					tui,
+					theme,
+					keybindings,
+					() => {
+						void showAgentsOverlay(pi, ctx);
+					},
+					() => launched.length > 0 || backgroundJobs(pi).length > 0,
+				),
 		);
 	});
 
