@@ -1,0 +1,47 @@
+# Permission policy
+
+`config.jsonc` is the policy for `@gotgenes/pi-permission-system`. `install.sh` links it to
+`~/.pi/agent/extensions/pi-permission-system/config.json`. Only the file is linked. The folder `logs/` next to it holds
+the bash commands that Pi ran, so it must stay out of the repo.
+
+The policy does nothing until the 2 packages are installed. Install the classifier first, then the permission system.
+Keep the versions pinned.
+
+```nu
+pi install npm:pi-permission-classifier@0.6.1
+pi install npm:@gotgenes/pi-permission-system@42.2.1
+open ~/.pi/agent/settings.json | get packages
+```
+
+The classifier must come before the permission system in that list.
+
+## The judge
+
+The policy lists `permission-judge` in `authorizerChain`. The judge decides only the asks that the policy sends to `ask`.
+Its settings are machine-local. They are not in git. They live in
+`~/.pi/agent/extensions/pi-permission-classifier/config.json`. The trial found one model that is both fast and safe:
+
+```nu
+{ provider: "google-vertex", model: "gemini-3.1-flash-lite", timeoutMs: 5000 } | to json | save ~/.pi/agent/extensions/pi-permission-classifier/config.json
+```
+
+The model needs the Vertex endpoint `global`, a project and a login. Put the project and the region in a machine-local file in
+`$nu.user-autoload-dirs`:
+
+```nu
+let dir = ($nu.user-autoload-dirs | first)
+mkdir $dir
+"$env.GOOGLE_CLOUD_PROJECT = \"<project>\"\n$env.GOOGLE_CLOUD_LOCATION = \"global\"\n" | save ($dir | path join pi-judge.nu)
+gcloud auth application-default login
+```
+
+The login expires. When the footer shows `call-failed` or `breaker open`, run the `gcloud` command again. While the judge
+fails, each ask opens the normal dialog. No command is allowed without the judge or you.
+
+## Check
+
+Start Pi. The footer must read `perm-judge: llm:google-vertex/gemini-3.1-flash-lite`, with no `(unresolved)`.
+To turn the judge off, remove `permission-judge` from `authorizerChain` in `config.jsonc`.
+
+The results of the trial (models, latency, risks, the corpus of 36 commands) are not in git. The scratch report was in
+`~/.pi/agent/tmp/`.

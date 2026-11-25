@@ -90,6 +90,16 @@ pi() {
 		[ -d "$target" ] && [ ! -L "$target" ] && rm -rf "$target"
 		ln -sfn "${dir%/}" "$target"
 	done
+	# Permission policy for @gotgenes/pi-permission-system (see pi/permission-system/README.md).
+	# Link the file only: the logs/ folder next to it holds the bash commands that ran and stays
+	# out of the repo. The package saves its own settings by renaming a temp file over config.json,
+	# which turns the link into a plain copy. Keep that copy, then link again.
+	perm_dir=${HOME}/.pi/agent/extensions/pi-permission-system
+	mkdir -p "$perm_dir"
+	if [ -f "$perm_dir/config.json" ] && [ ! -L "$perm_dir/config.json" ]; then
+		mv "$perm_dir/config.json" "$perm_dir/config.json.pre-dotfiles.$(date +%Y%m%d%H%M%S)"
+	fi
+	ln -sfn $(pwd)/pi/permission-system/config.jsonc "$perm_dir/config.json"
 	for f in ${HOME}/.claude/agents/*.md; do
 		[ -e "$f" ] || continue
 		ln -sfn "$f" ${HOME}/.pi/agent/agents/"$(basename "$f")"

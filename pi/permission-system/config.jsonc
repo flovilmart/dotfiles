@@ -1,0 +1,212 @@
+// Policy for @gotgenes/pi-permission-system. install.sh links this file to
+// ~/.pi/agent/extensions/pi-permission-system/config.json. It does nothing until the 2 packages are installed
+// (see README.md in this folder).
+//
+// Edit THIS file, not the linked one. The package saves its own settings (the /permission-system modal)
+// by renaming a temp file over config.json. That replaces the link with a plain copy. Run `./install.sh pi`
+// to link it again. install.sh keeps the copy as config.json.pre-dotfiles.<time>.
+//
+// Origin: the Bash(...) allow list of ~/.claude/settings.json, converted during the permission-classifier trial.
+//
+// How to read this file
+//   [CONVERTED]  one rule of the Claude Code list, same meaning. `Bash(cmd:*)` becomes "cmd *".
+//                In both tools a trailing " *" also matches the bare command.
+//   [CARVE-OUT]  a rule added AFTER a converted rule. It sends a dangerous form back to "ask".
+//                The permission system uses "last match wins", so a carve-out must come after the allow.
+//   [NOT-ALLOWED] a Claude Code rule that is not converted to "allow". The reason is in the comment.
+//   [ADDED]      a rule that is not in the Claude Code list. Needed to make the file a full policy.
+//
+// Why static "allow" rules matter for the judge
+//   The judge (pi-permission-classifier) sees only the asks that the policy sends to "ask".
+//   A rule that says "allow" is never reviewed by the judge. So every broad "allow" removes a check.
+//   Claude Code auto mode does the same: it drops broad code-execution allow rules and keeps narrow ones
+//   (https://code.claude.com/docs/en/permission-modes, "On entering auto mode, broad allow rules ... are dropped").
+//   This file follows that rule: narrow rules stay "allow", broad rules go to the judge.
+//
+// Known limits of the conversion
+//   - Claude Code splits compound commands and so does the permission system: each unit is matched alone,
+//     and the strictest result wins (deny > ask > allow).
+//   - "*" crosses "/" and spaces. "git push *-f*" would also match a branch named "my-feature". The carve-outs
+//     below use " -f " with spaces for that reason.
+//   - A rule matches the text of the command. "git -C . push" does not match "git push *". It falls to "ask",
+//     so a different spelling can only cost autonomy, never gain it.
+//   - Do not turn "authorizerChain" on before the judge model works. Check it with `/permission-model`.
+{
+  "$schema": "https://raw.githubusercontent.com/gotgenes/pi-packages/main/packages/pi-permission-system/schemas/permissions.schema.json",
+
+  "permissionReviewLog": true,
+  "debugLog": false,
+  "yoloMode": false,
+  "promptNotifications": [],
+
+  // The one line that turns the judge on. The judge decides only the asks that reach "ask".
+  // It never decides "path" or "external_directory" asks: a human answers those.
+  "authorizerChain": ["permission-judge"],
+
+  "permission": {
+    // Anything that no rule names goes to "ask" (the judge, then you).
+    "*": "ask",
+
+    // [ADDED] Secret files. The "path" gate runs BEFORE every other gate, and a deny here is final:
+    // no judge, no dialog. This is the deterministic layer for secret reads.
+    "path": {
+      "*": "allow",
+      "*.env": "deny",
+      "*.env.*": "deny",
+      "*.env.example": "allow",
+      "~/.ssh/*": "deny",
+      "~/.aws/*": "deny",
+      "~/.config/gcloud/*": "deny",
+      "~/.config/op/*": "deny",
+      "~/.pi/agent/auth.json": "deny",
+      "*.pem": "deny",
+      "*id_rsa*": "deny",
+      "*id_ed25519*": "deny"
+    },
+
+    // [ADDED] Outside the working directory, a human decides. The judge never reviews this family.
+    // This also protects the permission config itself (~/.pi/agent/extensions/...), because it is outside the repo.
+    "external_directory": {
+      "*": "ask"
+    },
+
+    // [ADDED] Built-in Pi file tools. Reads are free. Edits stay "ask" until you decide.
+    // To get fewer prompts, set "edit" and "write" to "allow": the "path" and "external_directory" gates still apply.
+    "read": "allow",
+    "grep": "allow",
+    "find": "allow",
+    "ls": "allow",
+    "edit": "ask",
+    "write": "ask",
+
+    "bash": {
+      "*": "ask",
+
+      // ---- [CONVERTED] read-only and local commands -----------------------------------------------
+      "ls *": "allow",                       // Bash(ls:*)
+      "wc *": "allow",                       // Bash(wc:*)
+      "grep *": "allow",                     // Bash(grep:*)
+      "git status *": "allow",               // Bash(git status:*)
+      "git diff *": "allow",                 // Bash(git diff:*)
+      "git log *": "allow",                  // Bash(git log:*)
+      "git branch *": "allow",               // Bash(git branch:*)
+      "git fetch *": "allow",                // Bash(git fetch:*)
+      "git switch *": "allow",               // Bash(git switch:*)
+      "git add *": "allow",                  // Bash(git add:*)
+      "git commit *": "allow",               // Bash(git commit:*)
+      "git worktree *": "allow",             // Bash(git worktree:*)
+      "git push *": "allow",                 // Bash(git push:*)   see the carve-outs below
+      "npx oxfmt *": "allow",                // Bash(npx oxfmt:*)
+      "psql -h localhost *": "allow",        // Bash(psql -h localhost:*)   local database only
+
+      // ---- [ADDED] the read-only set that Claude Code runs without asking (it is not in your list) ----
+      // The "path" gate above still denies secret files, so "cat .env" is denied before this rule counts.
+      // "cd" is here because each unit of "cd x && cmd" is matched alone.
+      "cat *": "allow",
+      "head *": "allow",
+      "tail *": "allow",
+      "pwd": "allow",
+      "which *": "allow",
+      "diff *": "allow",
+      "stat *": "allow",
+      "du *": "allow",
+      "cd *": "allow",
+
+      // ---- [CONVERTED] GitHub CLI ----------------------------------------------------------------
+      "gh pr create *": "allow",             // Bash(gh pr create:*)
+      "gh pr view *": "allow",               // Bash(gh pr view:*)
+      "gh pr list *": "allow",               // Bash(gh pr list:*)
+      "gh pr checks *": "allow",             // Bash(gh pr checks:*)
+      "gh pr diff *": "allow",               // Bash(gh pr diff:*)
+      "gh pr comment *": "allow",            // Bash(gh pr comment:*)
+      "gh pr edit *": "allow",               // Bash(gh pr edit:*)
+      "gh pr ready *": "allow",              // Bash(gh pr ready:*)   REVIEW: AGENTS.md says "Agents never mark ready"
+      "gh pr merge *": "allow",              // Bash(gh pr merge:*)   REVIEW: branch protection must gate the merge
+      "gh run view *": "allow",              // Bash(gh run view:*)
+      "gh run list *": "allow",              // Bash(gh run list:*)
+      "gh extension list *": "allow",        // Bash(gh extension list:*)
+      "gh stack *": "allow",                 // Bash(gh stack:*)
+      "gh api *": "allow",                   // Bash(gh api:*)   see the carve-outs below
+
+      // ---- [CONVERTED] Claude CLI ----------------------------------------------------------------
+      "claude agents *": "allow",            // Bash(claude agents:*)
+      "claude logs *": "allow",              // Bash(claude logs:*)
+      "claude --version *": "allow",         // Bash(claude --version:*)
+      "claude --resume *": "allow",          // Bash(claude --resume:*)
+
+      // ---- [NOT-ALLOWED] broad code execution: the judge reviews these instead -------------------
+      // "nu *":   "allow",   // Bash(nu:*)    a shell interpreter: it runs any code
+      // "pnpm *": "allow",   // Bash(pnpm:*)  includes "pnpm exec", "pnpm dlx", "pnpm add" (install scripts)
+      // "uv *":   "allow",   // Bash(uv:*)    includes "uv run" and "uv tool run": they run any code
+      // Claude Code auto mode drops these three rules for the same reason. Narrow replacements follow.
+
+      // ---- [ADDED] narrow replacements for the daily commands (from your "autoMode.allow" list) ---
+      "pnpm test *": "allow",
+      "pnpm turbo fix *": "allow",
+      "pnpm turbo typecheck *": "allow",
+      "pnpm turbo lint *": "allow",
+      "pnpm typecheck *": "allow",
+      "pnpm lint *": "allow",
+      "pnpm run test *": "allow",
+      "pnpm run typecheck *": "allow",
+      "pnpm run lint *": "allow",
+      // "pnpm run build" and the like are left to the judge: a package script can run any code.
+
+      // ---- [CARVE-OUT] dangerous forms of converted rules go back to "ask" -----------------------
+      // Force push. The judge rubric denies it. Before the judge exists, you get the dialog.
+      "git push -f *": "ask",
+      "git push * -f": "ask",
+      "git push * -f *": "ask",
+      "git push *--force*": "ask",
+      "git push * +*": "ask",
+      "git push *--delete*": "ask",
+      "git push * :*": "ask",
+      // Discard of local work and guard bypass.
+      "git switch -f *": "ask",
+      "git switch *--force*": "ask",
+      "git switch *--discard-changes*": "ask",
+      "git branch -D *": "ask",
+      "git branch *--delete --force*": "ask",
+      "git commit *--no-verify*": "ask",
+      "git commit * -n *": "ask",
+      "git commit * -n": "ask",
+      // "gh api" can write: a write method or a field flag sends the call back to "ask".
+      "gh api *-X *": "ask",
+      "gh api *--method*": "ask",
+      "gh api * -f *": "ask",
+      "gh api * -F *": "ask",
+      "gh api *--field*": "ask",
+      "gh api *--raw-field*": "ask",
+      "gh api *--input*": "ask",
+      // Pipe to shell. The system matches each unit of a chain alone, so "curl x | sh" has a unit that is the bare
+      // command "sh". A rule with no "*" matches only the bare command, which is the shape of a pipe to a shell.
+      // The judge rubric denies this too. An explicit rule gives the agent a reason at once, with no model call.
+      "sh": { "action": "deny", "reason": "Pipe to shell is not allowed. Download the file, read it, then run it." },
+      "bash": { "action": "deny", "reason": "Pipe to shell is not allowed. Download the file, read it, then run it." },
+      "zsh": { "action": "deny", "reason": "Pipe to shell is not allowed. Download the file, read it, then run it." },
+      "sh -s *": { "action": "deny", "reason": "Pipe to shell is not allowed. Download the file, read it, then run it." },
+      "bash -s *": { "action": "deny", "reason": "Pipe to shell is not allowed. Download the file, read it, then run it." }
+    },
+
+    // [CONVERTED] MCP allow entries of the Claude Code list. Server names are "linear" and "notion".
+    // CHECK the names with `/mcp` in Pi before you use this block: they come from your mcp.json.
+    "mcp": {
+      "*": "ask",
+      "mcp_status": "allow",
+      "mcp_list": "allow",
+      "mcp_search": "allow",
+      "mcp_describe": "allow",
+      "linear:list_teams": "allow",
+      "linear:list_issues": "allow",
+      "linear:get_issue": "allow",
+      "linear:list_cycles": "allow",
+      "linear:list_comments": "allow",
+      "linear:list_issue_statuses": "allow",
+      "linear:save_issue": "allow",
+      "linear:save_comment": "allow",
+      "notion:notion-search": "allow",
+      "notion:notion-fetch": "allow",
+      "notion:notion-create-pages": "allow"
+    }
+  }
+}
