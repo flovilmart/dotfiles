@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "0.84.4",
+  "lastChangelogVersion": "1.6.0",
   "theme": "dark",
   "defaultProvider": "anthropic",
   "defaultModel": "claude-sonnet-5-5",
@@ -9,5 +9,12 @@
   "defaultThinkingLevel": "xhigh",
   "modelThinkingLevels": {
     "anthropic/claude-opus-5": "high"
+  },
+  "hideThinkingBlock": true,
+  "extensions": [
+    "-builtin:mcp"
+  ],
+  "extensionChangelogVersions": {
+    "{\"source\":\"npm:pi-mcp-adapter\",\"scope\":\"user\"}": "7.0.1"
   }
 }
