@@ -23,3 +23,7 @@ agent/npm/
 
 # claude-compat local state (selected output style).
 agent/claude-compat.json
+
+# Scratch space and trial directories (never config). Example: the permission-classifier trial.
+agent/tmp/
+agent-trial/
