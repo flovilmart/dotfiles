@@ -1,0 +1,188 @@
+import assert from 'node:assert/strict'
+import path from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { LiveAgent } from '../live-agent.ts'
+import { runAgentProcess } from '../run-agent.ts'
+import { liveSummary, plainStyle, summarizeArgs, transcriptLines } from '../transcript.ts'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+process.env.PI_BG_PI_BIN = path.join(here, 'fake-pi.mjs')
+
+const run = (task, extra = {}) => {
+  const live = new LiveAgent('label', 'implementer')
+  const done = runAgentProcess({ cwd: here, task, live, ...extra })
+  return { live, done }
+}
+const until = async (fn, ms = 3000) => {
+  const t0 = Date.now()
+  while (!fn()) {
+    if (Date.now() - t0 > ms) throw new Error('timed out waiting')
+    await new Promise((r) => setTimeout(r, 10))
+  }
+}
+
+// ------------------------------------------------------------------ the model
+
+test('events build a transcript: task, tool call and result, answer', () => {
+  const live = new LiveAgent('x')
+  live.ingest({ type: 'message_end', message: { role: 'user', content: 'Task: do it' } })
+  live.ingest({ type: 'message_end', message: { role: 'assistant', model: 'm', usage: { output: 5, cost: { total: 0.5 } }, content: [{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }] } })
+  live.ingest({ type: 'tool_execution_start', toolCallId: 'c1', toolName: 'bash', args: { command: 'ls' } })
+  assert.equal(live.entries.find((e) => e.kind === 'tool').status, 'running')
+  live.ingest({ type: 'tool_execution_end', toolCallId: 'c1', toolName: 'bash', result: { content: [{ type: 'text', text: 'a\nb' }] }, isError: false })
+  live.ingest({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'All done.' }] } })
+
+  assert.deepEqual(live.entries.map((e) => e.kind), ['task', 'tool', 'assistant'])
+  const tool = live.entries[1]
+  assert.equal(tool.status, 'ok')
+  assert.equal(tool.output, 'a\nb')
+  assert.deepEqual(live.usage, { turns: 2, output: 5, cost: 0.5 })
+  assert.equal(live.model, 'm')
+  const text = transcriptLines(live, plainStyle).join('\n')
+  assert.match(text, /▍ task/)
+  assert.match(text, /⏺ bash ls/)
+  assert.match(text, /⎿ a/)
+  assert.match(text, /All done\./)
+})
+
+test('streaming text shows before the message ends and clears after', () => {
+  const live = new LiveAgent('x')
+  live.ingest({ type: 'message_start', message: { role: 'assistant' } })
+  live.ingest({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Hel' } })
+  live.ingest({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'lo' } })
+  assert.match(transcriptLines(live, plainStyle).join('\n'), /Hello/)
+  live.ingest({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Hello' }] } })
+  assert.equal(live.streaming.text, '')
+  assert.equal(transcriptLines(live, plainStyle).filter((l) => l.includes('Hello')).length, 1)
+})
+
+test('a failed tool shows its error output', () => {
+  const live = new LiveAgent('x')
+  live.ingest({ type: 'tool_execution_start', toolCallId: 'c', toolName: 'read', args: { path: '/nope' } })
+  live.ingest({ type: 'tool_execution_end', toolCallId: 'c', toolName: 'read', result: { content: [{ type: 'text', text: 'ENOENT' }] }, isError: true })
+  assert.equal(live.entries[0].status, 'error')
+  assert.match(transcriptLines(live, plainStyle).join('\n'), /read \/nope\n  ⎿ ENOENT/)
+})
+
+test('steer needs a running agent, writes one JSON line, and keeps a record', () => {
+  const live = new LiveAgent('x')
+  assert.equal(live.steer('hi').ok, false) // not started
+  const sent = []
+  live.attach((l) => sent.push(l))
+  assert.equal(live.steer('  ').ok, false)
+  assert.equal(live.steer('use the cache').ok, true)
+  assert.deepEqual(sent.map((l) => JSON.parse(l)), [{ type: 'steer', message: 'use the cache' }])
+  assert.deepEqual(live.interventions, ['use the cache'])
+  assert.deepEqual(live.queue, ['use the cache'])
+  live.ingest({ type: 'queue_update', steering: [], followUp: [] }) // the child delivered it
+  assert.deepEqual(live.queue, [])
+  live.ingest({ type: 'agent_settled' })
+  assert.equal(live.steer('too late').ok, false)
+  assert.equal(sent.length, 1)
+})
+
+test('a delivered steering message shows as "you", after the task', () => {
+  const live = new LiveAgent('x')
+  live.ingest({ type: 'message_end', message: { role: 'user', content: 'Task: a' } })
+  live.ingest({ type: 'message_end', message: { role: 'user', content: 'go left' } })
+  assert.deepEqual(live.entries.map((e) => e.kind), ['task', 'steer'])
+})
+
+test('close ends running tools and drops the queue; listeners fire and can leave', () => {
+  const live = new LiveAgent('x')
+  let n = 0
+  const off = live.subscribe(() => n++)
+  live.attach(() => {})
+  live.ingest({ type: 'tool_execution_start', toolCallId: 'c', toolName: 'bash', args: {} })
+  live.close('cancelled')
+  assert.equal(live.entries[0].status, 'error')
+  assert.equal(live.finished, true)
+  const seen = n
+  off()
+  live.ingest({ type: 'queue_update', steering: ['x'] })
+  assert.equal(n, seen)
+})
+
+test('the entry list is capped', () => {
+  const live = new LiveAgent('x')
+  for (let i = 0; i < 700; i++) live.ingest({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: `m${i}` }] } })
+  assert.equal(live.entries.length, 600)
+  assert.equal(live.entries.at(-1).text, 'm699')
+})
+
+test('argument summaries pick the useful field', () => {
+  assert.equal(summarizeArgs({ command: 'ls\n  -la' }), 'ls -la')
+  assert.equal(summarizeArgs({ path: '/a/b', content: 'x'.repeat(500) }), '/a/b')
+  assert.equal(summarizeArgs({ n: 1 }), '{"n":1}')
+  assert.equal(summarizeArgs({}), '')
+})
+
+test('the summary line names the state', () => {
+  const live = new LiveAgent('x')
+  assert.match(liveSummary(live, plainStyle), /queued/)
+  live.attach(() => {})
+  assert.match(liveSummary(live, plainStyle), /running/)
+  live.close('failed')
+  assert.match(liveSummary(live, plainStyle), /failed/)
+})
+
+// ------------------------------------------------------------- the transport
+
+test('RPC runner: runs the task, finishes on settle, and the child exits', async () => {
+  const { live, done } = run('plain task')
+  const r = await done
+  assert.equal(r.ok, true)
+  assert.equal(r.output, 'final')
+  assert.equal(r.model, 'fake-model')
+  assert.deepEqual({ turns: r.usage.turns, output: r.usage.output }, { turns: 2, output: 14 })
+  assert.equal(live.status, 'done')
+  assert.deepEqual(live.entries.map((e) => e.kind), ['task', 'tool', 'assistant'])
+  assert.equal(live.entries[0].text, 'Task: plain task')
+})
+
+test('RPC runner: a steering message reaches the child while it runs', async () => {
+  const { live, done } = run('steer me')
+  await until(() => live.active && live.entries.some((e) => e.kind === 'tool'))
+  assert.equal(live.steer('also say hello').ok, true)
+  const r = await done
+  assert.equal(r.ok, true)
+  assert.equal(r.output, 'final, steered with: also say hello')
+  assert.deepEqual(live.entries.map((e) => e.kind), ['task', 'tool', 'steer', 'assistant'])
+  assert.deepEqual(live.interventions, ['also say hello'])
+  assert.equal(live.steer('late').ok, false)
+})
+
+test('RPC runner: dialogs from the child are answered "cancelled", as in json mode', async () => {
+  const { done } = run('dialog please')
+  const r = await done
+  assert.equal(r.ok, true)
+  assert.match(r.output, /dialog answered: .*"cancelled":true/)
+})
+
+test('RPC runner: a rejected prompt is a failure, not a hang', async () => {
+  const { live, done } = run('reject this')
+  const r = await done
+  assert.equal(r.ok, false)
+  assert.match(r.error, /prompt rejected: no model/)
+  assert.equal(live.status, 'failed')
+})
+
+test('RPC runner: abort kills the child and marks the agent cancelled', async () => {
+  const ctl = new AbortController()
+  const { live, done } = run('hang forever', { signal: ctl.signal })
+  await until(() => live.active)
+  ctl.abort()
+  const r = await done
+  assert.equal(r.ok, false)
+  assert.equal(r.aborted, true)
+  assert.equal(live.status, 'cancelled')
+})
+
+test('RPC runner: the timeout fails the run', async () => {
+  const { live, done } = run('hang forever', { timeoutMs: 300 })
+  const r = await done
+  assert.equal(r.ok, false)
+  assert.equal(r.timedOut, true)
+  assert.equal(live.status, 'failed')
+})

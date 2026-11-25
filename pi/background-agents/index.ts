@@ -14,7 +14,9 @@
  *                     `agent()` backed by pi processes. Always in the background;
  *                     finished stages are cached per run id for resume.
  * - Tool `AgentJobs`  list | status | wait | cancel | result.
- * - Command `/bg`     list jobs.
+ * - Command `/bg`     jump into a running job: `/bg` lists jobs, `/bg <id>` opens one, `/bg list` prints them.
+ *                     The overlay shows the child's live transcript and sends it steering messages.
+ *                     Needs the child in RPC mode (run-agent.ts `live`), so every background child has one.
  *
  * Agent definitions, model aliases and tool-name mapping come from the shared
  * `../lib/agents.ts`, so the shared Claude agent files work unchanged.
@@ -26,9 +28,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { type AgentConfig, discoverAgents, resolveModelAlias } from "../lib/agents.ts";
+import { browseJobs, type JobView, openJobViewer, type ViewerDeps } from "./agent-view.ts";
+import { LiveAgent } from "./live-agent.ts";
 import { type AgentRunResult, addUsage, emptyUsage, runAgentProcess, Semaphore, type UsageStats } from "./run-agent.ts";
 import { parseStructured, repairTask, schemaInstruction } from "./structured.ts";
 import { runWorkflowSource, type StageCache } from "./workflow-runtime.ts";
@@ -54,6 +58,8 @@ interface Job {
 	activity?: string;
 	phase?: string;
 	stages: Array<{ label: string; agent: string; status: string }>;
+	/** One live child per `Agent` job; one per stage for a workflow. Read by the jump-in overlay. */
+	agents: LiveAgent[];
 	log: string[];
 	dir: string;
 	resultFile?: string;
@@ -100,7 +106,7 @@ export default function (pi: ExtensionAPI) {
 	const refreshStatus = () => {
 		const running = [...jobs.values()].filter((j) => j.status === "running").length;
 		try {
-			ui?.setStatus("bg-agents", running > 0 ? `⚙ ${running} background` : undefined);
+			ui?.setStatus("bg-agents", running > 0 ? `⚙ ${running} background · /bg` : undefined);
 		} catch {
 			/* UI gone */
 		}
@@ -131,7 +137,11 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	const finish = (job: Job, status: JobStatus, body: string) => {
+	const finish = (job: Job, status: JobStatus, result: string) => {
+		const said = job.agents.flatMap((a) => a.interventions);
+		const body = said.length
+			? `${result}\n\nA human sent ${said.length} message${said.length === 1 ? "" : "s"} to this agent while it ran. The agent saw them:\n${said.map((m) => `- ${m}`).join("\n")}`
+			: result;
 		job.status = status;
 		job.endedAt = Date.now();
 		job.activity = undefined;
@@ -169,6 +179,7 @@ export default function (pi: ExtensionAPI) {
 			abort: new AbortController(),
 			done: Promise.resolve(),
 			stages: [],
+			agents: [],
 			log: [],
 			dir,
 		};
@@ -247,11 +258,14 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const job = newJob("agent", params.description);
+			const live = new LiveAgent(params.description, params.subagent_type);
+			job.agents.push(live);
 			job.done = (async () => {
 				const result = await semaphore.run(() =>
 					traced(params.subagent_type ?? "general-purpose", () =>
 						runAgentProcess({
 							...runOptions,
+							live,
 							signal: job.abort.signal,
 							onActivity: (a) => {
 								job.activity = a;
@@ -342,7 +356,9 @@ export default function (pi: ExtensionAPI) {
 					addUsage(job.usage, r.usage);
 					if (r.model) job.models.add(r.model);
 				};
-				const result = await semaphore.run(() => traced(options.agentType ?? "general-purpose", () => runAgentProcess({ ...base, task, onActivity: (a) => (job.activity = `${options.label ?? options.agentType}: ${a}`) })));
+				const live = new LiveAgent(options.label ?? options.agentType ?? "agent", options.agentType);
+				job.agents.push(live);
+				const result = await semaphore.run(() => traced(options.agentType ?? "general-purpose", () => runAgentProcess({ ...base, task, live, onActivity: (a) => (job.activity = `${options.label ?? options.agentType}: ${a}`) })));
 				account(result);
 				if (!result.ok) {
 					job.log.push(`${options.label ?? options.agentType} failed: ${result.error}`);
@@ -399,9 +415,23 @@ export default function (pi: ExtensionAPI) {
 
 	// ------------------------------------------------------------- AgentJobs
 
+	/** Usage of finished children plus what the running ones have used so far. */
+	const usageOf = (job: Job): UsageStats => {
+		const u = { ...job.usage };
+		for (const a of job.agents) {
+			if (a.finished) continue;
+			u.turns += a.usage.turns;
+			u.output += a.usage.output;
+			u.cost += a.usage.cost;
+		}
+		return u;
+	};
+
+	/** `running · 3m12s · 12 turns · ↓4k tok · $0.42 · model` */
+	const stats = (job: Job): string => `${job.status} · ${formatDuration((job.endedAt ?? Date.now()) - job.startedAt)} · ${formatUsage(usageOf(job))}${modelNote(job)}`;
+
 	const describe = (job: Job, detailed: boolean): string => {
-		const end = job.endedAt ?? Date.now();
-		const head = `${job.id} · ${job.kind} · ${job.label} · ${job.status} · ${formatDuration(end - job.startedAt)} · ${formatUsage(job.usage)}${modelNote(job)}`;
+		const head = `${job.id} · ${job.kind} · ${job.label} · ${stats(job)}`;
 		if (!detailed) return head;
 		const lines = [head];
 		if (job.phase) lines.push(`phase: ${job.phase}`);
@@ -448,11 +478,58 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	// ------------------------------------------------------------ jump in
+
+	const viewOf = (job: Job): JobView => ({
+		id: job.id,
+		kind: job.kind,
+		label: job.label,
+		get status() {
+			return job.status;
+		},
+		agents: job.agents,
+		describe: () => stats(job),
+	});
+	const viewerDeps: ViewerDeps = { cancel: (view) => jobs.get(view.id)?.abort.abort() };
+	const views = () => [...jobs.values()].map(viewOf);
+
+	const jumpIn = async (ctx: ExtensionContext, id?: string) => {
+		if (!ctx.hasUI) return;
+		const job = id ? jobs.get(id) : undefined;
+		if (id && !job) {
+			ctx.ui.notify(`Unknown background job ${id}. Known: ${[...jobs.keys()].join(", ") || "none"}`, "warning");
+			return;
+		}
+		if (job) await openJobViewer(ctx, viewOf(job), viewerDeps);
+		else await browseJobs(ctx, views, viewerDeps);
+	};
+
+	// Other extensions (rex-agents: the left-arrow gesture) reach jobs through the shared bus.
+	// `bg-agents:list` is answered at once, through `reply`, so a caller can use the jobs in the same tick.
+	const unsubscribe: Array<() => void> = [];
+	pi.on("session_start", () => {
+		unsubscribe.push(
+			pi.events.on("bg-agents:list", (data: unknown) => (data as { reply?: (jobs: JobView[]) => void })?.reply?.(views())),
+			pi.events.on("bg-agents:open", (data: unknown) => {
+				const { ctx, id } = data as { ctx: ExtensionContext; id?: string };
+				void jumpIn(ctx, id);
+			}),
+		);
+	});
+	pi.on("session_shutdown", () => {
+		for (const off of unsubscribe.splice(0)) off();
+	});
+
 	pi.registerCommand("bg", {
-		description: "List background agents and workflows",
-		handler: async (_args, ctx) => {
-			const lines = [...jobs.values()].map((j) => describe(j, true));
-			ctx.ui.notify(lines.join("\n\n") || "No background jobs.", "info");
+		description: "Jump into background agents: /bg (pick one), /bg <id> (open it), /bg list (print status)",
+		handler: async (args, ctx) => {
+			const arg = (args ?? "").trim();
+			if (arg === "list" || !ctx.hasUI) {
+				const lines = [...jobs.values()].map((j) => describe(j, true));
+				ctx.ui.notify(lines.join("\n\n") || "No background jobs.", "info");
+				return;
+			}
+			await jumpIn(ctx, arg || undefined);
 		},
 	});
 }

@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { LiveAgent } from "./live-agent.ts";
 
 export interface UsageStats {
 	input: number;
@@ -25,6 +26,12 @@ export interface AgentRunOptions {
 	signal?: AbortSignal;
 	timeoutMs?: number;
 	onActivity?: (summary: string) => void;
+	/**
+	 * Run the child in RPC mode and keep its stdin open, so a human can read its transcript and
+	 * steer it while it runs. The runner feeds the child's events to `live` and ends the child when
+	 * the run settles. Without it the child runs one-shot in JSON mode and nothing can reach it.
+	 */
+	live?: LiveAgent;
 }
 
 export interface AgentRunResult {
@@ -52,6 +59,8 @@ export function addUsage(into: UsageStats, add: UsageStats): void {
 }
 
 function piInvocation(args: string[]): { command: string; args: string[] } {
+	// Test hook: run another executable in place of pi (test/live-agent.test.mjs uses a fake RPC child).
+	if (process.env.PI_BG_PI_BIN) return { command: process.env.PI_BG_PI_BIN, args };
 	const script = process.argv[1];
 	if (script && !script.startsWith("/$bunfs/root/") && fs.existsSync(script)) {
 		return { command: process.execPath, args: [script, ...args] };
@@ -76,7 +85,8 @@ function lastAssistantText(messages: Msg[]): string {
 
 export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRunResult> {
 	const started = Date.now();
-	const args = ["--mode", "json", "-p", "--no-session"];
+	const live = options.live;
+	const args = live ? ["--mode", "rpc", "--no-session"] : ["--mode", "json", "-p", "--no-session"];
 	if (options.model) args.push("--model", options.model);
 	if (options.thinking) args.push("--thinking", options.thinking);
 	if (options.noTools) args.push("--no-tools");
@@ -89,7 +99,8 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 		fs.writeFileSync(file, options.systemPrompt, { encoding: "utf-8", mode: 0o600 });
 		args.push("--append-system-prompt", file);
 	}
-	args.push(`Task: ${options.task}`);
+	const taskMessage = `Task: ${options.task}`;
+	if (!live) args.push(taskMessage);
 
 	const messages: Msg[] = [];
 	const usage = emptyUsage();
@@ -105,10 +116,32 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 		const proc = spawn(inv.command, inv.args, {
 			cwd: options.cwd,
 			shell: false,
-			stdio: ["ignore", "pipe", "pipe"],
+			stdio: [live ? "pipe" : "ignore", "pipe", "pipe"],
 			env: { ...process.env, PI_BG_AGENTS_CHILD: "1" },
 		});
 		let buffer = "";
+
+		const send = (cmd: object) => {
+			if (proc.stdin?.writable) proc.stdin.write(`${JSON.stringify(cmd)}\n`);
+		};
+		// Closing stdin makes an RPC child exit once it is idle. If it does not, kill it.
+		const endInput = () => {
+			if (!proc.stdin || proc.stdin.destroyed) return;
+			proc.stdin.end();
+			const t = setTimeout(() => {
+				if (proc.exitCode === null) proc.kill("SIGTERM");
+			}, 10_000);
+			t.unref();
+			proc.on("close", () => clearTimeout(t));
+		};
+		if (live) {
+			proc.stdin?.on("error", () => {}); // the child can exit while we write
+			live.attach((line) => {
+				if (!proc.stdin?.writable) throw new Error("the agent process is not running");
+				proc.stdin.write(`${line}\n`);
+			});
+			send({ type: "prompt", message: taskMessage });
+		}
 
 		const handle = (line: string) => {
 			if (!line.trim()) return;
@@ -116,6 +149,23 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 			try {
 				event = JSON.parse(line);
 			} catch {
+				return;
+			}
+			live?.ingest(event);
+			if (event.type === "extension_ui_request") {
+				// RPC mode turns dialogs into requests that block until answered. Json mode had no UI and
+				// every dialog took its default, so answer "cancelled" to keep that behavior.
+				if (["select", "confirm", "input", "editor"].includes(event.method)) send({ type: "extension_ui_response", id: event.id, cancelled: true });
+				return;
+			}
+			if (live && event.type === "response" && event.command === "prompt" && event.success === false) {
+				errorMessage = `prompt rejected: ${event.error ?? "unknown error"}`;
+				stopReason = "error";
+				endInput();
+				return;
+			}
+			if (live && event.type === "agent_settled") {
+				endInput();
 				return;
 			}
 			if (event.type === "message_end" && event.message) {
@@ -137,13 +187,13 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 			}
 		};
 
-		proc.stdout.on("data", (d) => {
+		proc.stdout?.on("data", (d) => {
 			buffer += d.toString();
 			const lines = buffer.split("\n");
 			buffer = lines.pop() || "";
 			for (const l of lines) handle(l);
 		});
-		proc.stderr.on("data", (d) => {
+		proc.stderr?.on("data", (d) => {
 			stderr += d.toString();
 		});
 		proc.on("close", (code) => {
@@ -182,6 +232,7 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 
 	const output = lastAssistantText(messages);
 	const failed = exitCode !== 0 || stopReason === "error" || stopReason === "aborted" || aborted || timedOut;
+	live?.close(aborted ? "cancelled" : failed ? "failed" : "done");
 	return {
 		ok: !failed,
 		output,
@@ -199,7 +250,10 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 export class Semaphore {
 	private waiting: Array<() => void> = [];
 	private active = 0;
-	constructor(private readonly limit: number) {}
+	private readonly limit: number;
+	constructor(limit: number) {
+		this.limit = limit;
+	}
 	async run<T>(fn: () => Promise<T>): Promise<T> {
 		if (this.active >= this.limit) await new Promise<void>((resolve) => this.waiting.push(resolve));
 		this.active++;
