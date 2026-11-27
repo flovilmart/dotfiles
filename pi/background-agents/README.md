@@ -4,7 +4,7 @@ Non-blocking sub-agents and saved workflows for pi. Claude Code is unaffected: n
 
 | Tool | Purpose |
 | --- | --- |
-| `Agent` | Claude-compatible `{ description, prompt, subagent_type, run_in_background }`. In the background it returns at once; the session is woken with the report when the child finishes. |
+| `Agent` | Claude-compatible `{ description, prompt, subagent_type, run_in_background }`. In the background it returns at once; the session is woken with the report when the child finishes. `resume` continues a finished agent (see below). |
 | `Workflow` | `{ scriptPath, args, resumeFromRunId }`. Runs `~/.claude/workflows/*.js` unchanged (`args`, `agent`, `parallel`, `phase`, `log`). Always background. Finished stages are cached per run id. |
 | `AgentJobs` | `list`, `status <id>`, `wait [id]`, `cancel <id>`, `result <id>`. |
 | `/bg` | jump into a running job (see below). `/bg list` prints every job. `/bg pop <id>` moves an agent to a Rex pane. |
@@ -39,6 +39,16 @@ When the job ends, its report to the parent session lists the messages that a hu
 - Each background agent keeps its session in `~/.pi/agent/background-agents/<id>/session/`. `meta.json` (`session`) and `AgentJobs status <id>` show the file.
 
 Limits: it needs pi inside Rex (`REX_SESSION`, `REX_BLOCK`). Only `Agent` jobs pop out; workflow stages and foreground agents keep `--no-session`. pi writes the session file after the first message, so an agent that has not started yet cannot pop out.
+
+## Resume a finished agent
+
+`Agent({ resume: "<job id>", prompt: "<next message>", description, run_in_background: true })` sends a finished background agent back to work with its full context. A new job (new id) runs `pi --mode rpc --session <file>` on the first agent's session file and sends `prompt` as the next message, as given. The result wakes the session like any background job, and says which job it resumes. The resumed job can itself pop out or be resumed.
+
+- The agent type, its system prompt and tools, and the working directory come from the first job (`subagent_type` and `cwd` are ignored). The model is resolved as for a fresh run.
+- The first job is found in memory, else in its `meta.json` (`session`, `cwd`, `agentType`, `model`, `resumedFrom`), so it can be resumed after a restart of pi.
+- One writer per session file. `resume` is refused when: the job is unknown; it is a workflow; it still runs; it is in a pane (or ended `popped`); another running job or a pane of this session uses the same session file; it has no saved session (it ran before sessions were kept); or the file is gone. Pop-out is refused while another job uses the file.
+
+Limits: it needs `run_in_background`. pi checks only the jobs of its own session: do not resume the same job from two pi sessions at once.
 
 How it works
 - A background child runs as `pi --mode rpc` and the parent keeps its stdin. Foreground `Agent` calls still run one-shot in JSON mode.

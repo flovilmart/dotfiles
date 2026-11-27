@@ -35,6 +35,8 @@ export interface AgentRunOptions {
 	live?: LiveAgent;
 	/** With `live`: keep the child's session in this directory instead of `--no-session`, so it can be resumed. */
 	sessionDir?: string;
+	/** With `live`: continue this saved session file; `task` is sent as the next message, as given. */
+	resumeSession?: string;
 	/** Called when a bash call of the child ends, with its duration (for the timing log). */
 	onTool?: (timing: ToolTiming) => void;
 }
@@ -93,7 +95,7 @@ function lastAssistantText(messages: Msg[]): string {
 export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRunResult> {
 	const started = Date.now();
 	const live = options.live;
-	const session = live && options.sessionDir ? ["--session-dir", options.sessionDir] : ["--no-session"];
+	const session = options.resumeSession ? ["--session", options.resumeSession] : options.sessionDir ? ["--session-dir", options.sessionDir] : ["--no-session"];
 	const args = live ? ["--mode", "rpc", ...session] : ["--mode", "json", "-p", "--no-session"];
 	if (options.model) args.push("--model", options.model);
 	if (options.thinking) args.push("--thinking", options.thinking);
@@ -107,7 +109,7 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 		fs.writeFileSync(file, options.systemPrompt, { encoding: "utf-8", mode: 0o600 });
 		args.push("--append-system-prompt", file);
 	}
-	const taskMessage = `Task: ${options.task}`;
+	const taskMessage = options.resumeSession ? options.task : `Task: ${options.task}`;
 	if (!live) args.push(taskMessage);
 
 	const messages: Msg[] = [];
@@ -159,7 +161,7 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 				proc.on("close", () => clearTimeout(t));
 			});
 			send({ type: "prompt", message: taskMessage });
-			if (options.sessionDir) send({ type: "get_state" });
+			if (options.sessionDir || options.resumeSession) send({ type: "get_state" });
 		}
 
 		const handle = (line: string) => {

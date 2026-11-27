@@ -9,6 +9,8 @@
  * - Tool `Agent`      { description, prompt, subagent_type, run_in_background }
  *                     Claude-compatible. In the background it returns at once and
  *                     wakes the session with the result when the child finishes.
+ *                     `resume: <job id>` continues a finished background agent's saved session with
+ *                     `prompt` as its next message (rules in resume.ts).
  * - Tool `Workflow`   { scriptPath, args, resumeFromRunId }
  *                     Runs the same saved scripts (~/.claude/workflows/*.js) with an
  *                     `agent()` backed by pi processes. Always in the background;
@@ -35,6 +37,7 @@ import { type AgentConfig, discoverAgents, resolveModelAlias } from "../lib/agen
 import { openPane, rexContext } from "../lib/rex.ts";
 import { browseJobs, type JobView, openJobViewer, type ViewerDeps } from "./agent-view.ts";
 import { LiveAgent } from "./live-agent.ts";
+import { readMeta, type ResumeSource, type SessionUser, sessionWriter, whyNotResume } from "./resume.ts";
 import { type AgentRunResult, addUsage, emptyUsage, runAgentProcess, Semaphore, type UsageStats } from "./run-agent.ts";
 import { appendTiming, type ToolTiming } from "./timing-log.ts";
 import { parseStructured, repairTask, schemaInstruction } from "./structured.ts";
@@ -69,6 +72,8 @@ interface Job {
 	resultFile?: string;
 	/** A pane took over the session file. A second pane would write the same file. */
 	inPane?: boolean;
+	/** This `Agent` job continues the session of an earlier one. */
+	resumedFrom?: { id: string; session: string };
 }
 
 interface DispatchDefaults {
@@ -144,6 +149,8 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	const sessionOf = (job: Job) => job.agents[0]?.sessionFile ?? job.resumedFrom?.session;
+
 	const finish = (job: Job, status: JobStatus, result: string) => {
 		const said = job.agents.flatMap((a) => a.interventions);
 		const body = said.length
@@ -154,10 +161,13 @@ export default function (pi: ExtensionAPI) {
 		job.activity = undefined;
 		job.resultFile = path.join(job.dir, "result.md");
 		fs.writeFileSync(job.resultFile, body);
-		const session = job.agents[0]?.sessionFile;
+		const session = sessionOf(job);
+		const live = job.agents[0];
+		// What `Agent({ resume })` needs after a restart of pi.
+		const agent = job.kind === "agent" ? { cwd: live?.resume?.cwd, agentType: live?.agentType ?? "", model: live?.resume?.model, resumedFrom: job.resumedFrom?.id } : {};
 		fs.writeFileSync(
 			path.join(job.dir, "meta.json"),
-			JSON.stringify({ id: job.id, kind: job.kind, label: job.label, status, session, models: [...job.models], usage: job.usage, ms: job.endedAt - job.startedAt }, null, 2),
+			JSON.stringify({ id: job.id, kind: job.kind, label: job.label, status, session, ...agent, models: [...job.models], usage: job.usage, ms: job.endedAt - job.startedAt }, null, 2),
 		);
 		const gone = "The owner popped this agent out into its own interactive pi session. It no longer runs in the background and will not report back here.";
 		const popped = status === "popped" ? [gone, `Session file: ${session}`, "", "Its last output:", ""] : [];
@@ -166,7 +176,7 @@ export default function (pi: ExtensionAPI) {
 		wake(
 			job,
 			[
-				`Background ${job.kind} ${job.id} (${job.label}) ${status} in ${formatDuration(job.endedAt - job.startedAt)} · ${formatUsage(job.usage)}${modelNote(job)}`,
+				`Background ${job.kind} ${job.id} (${job.label})${job.resumedFrom ? `, a resume of ${job.resumedFrom.id},` : ""} ${status} in ${formatDuration(job.endedAt - job.startedAt)} · ${formatUsage(job.usage)}${modelNote(job)}`,
 				"",
 				...popped,
 				inline,
@@ -204,6 +214,16 @@ export default function (pi: ExtensionAPI) {
 		thinking: ctx.thinkingLevel,
 	});
 
+	const sessionUsers = (): SessionUser[] => [...jobs.values()].map((j) => ({ id: j.id, running: j.status === "running", inPane: j.inPane, session: sessionOf(j) }));
+
+	// The job to resume: from memory, else from its meta.json, which survives a restart of pi.
+	const sourceOf = (id: string): ResumeSource | undefined => {
+		const job = jobs.get(id);
+		if (!job) return /^[\w-]+$/.test(id) ? readMeta(path.join(baseDir, id)) : undefined;
+		const live = job.agents[0];
+		return { id, kind: job.kind, status: job.status, inPane: job.inPane, session: sessionOf(job), cwd: live?.resume?.cwd, agentType: live?.agentType };
+	};
+
 	pi.on("session_start", (_event, ctx) => {
 		ui = ctx.hasUI ? (ctx.ui as typeof ui) : null;
 		refreshStatus();
@@ -224,6 +244,7 @@ export default function (pi: ExtensionAPI) {
 			"Foreground (default) blocks until the agent is done. Prefer background for anything longer than a minute,",
 			"and launch independent agents in the same turn so they run in parallel.",
 			"subagent_type names an agent from ~/.pi/agent/agents (repo-scout, implementer, verifier, ...); omit it for a general-purpose agent.",
+			"resume continues a finished background agent with its full context instead of starting a cold one.",
 		].join(" "),
 		promptSnippet: "Launch a sub-agent, optionally in the background (run_in_background) so your turn is not blocked",
 		promptGuidelines: [
@@ -236,18 +257,31 @@ export default function (pi: ExtensionAPI) {
 			subagent_type: Type.Optional(Type.String({ description: "Agent name, e.g. repo-scout" })),
 			run_in_background: Type.Optional(Type.Boolean({ description: "Return at once; the result arrives as a follow-up message" })),
 			cwd: Type.Optional(Type.String({ description: "Working directory for the agent (default: current)" })),
+			resume: Type.Optional(
+				Type.String({
+					description: "Job id of a finished background agent to continue with its full context. `prompt` is then the next message to it. Needs run_in_background.",
+				}),
+			),
 		}),
 
 		async execute(_id, params, signal, onUpdate, ctx) {
-			const agents = discoverAgents(ctx.cwd, "user").agents;
-			const def = params.subagent_type ? agents.find((a) => a.name === params.subagent_type) : undefined;
-			if (params.subagent_type && !def) {
-				const names = agents.map((a) => a.name).join(", ") || "none";
-				return { content: [{ type: "text", text: `Unknown subagent_type "${params.subagent_type}". Available: ${names}` }], details: {}, isError: true };
+			const fail = (text: string) => ({ content: [{ type: "text" as const, text }], details: {}, isError: true });
+			let source: ResumeSource | undefined;
+			if (params.resume) {
+				if (!params.run_in_background) return fail("resume needs run_in_background: true");
+				source = sourceOf(params.resume);
+				const why = whyNotResume(params.resume, source, sessionUsers(), fs.existsSync);
+				if (why) return fail(`Cannot resume: ${why}`);
 			}
+			// A resume keeps the agent type and the working directory of the source job.
+			const agentType = source ? source.agentType : params.subagent_type;
+			const typeName = agentType ?? "general-purpose";
+			const agents = discoverAgents(ctx.cwd, "user").agents;
+			const def = agentType ? agents.find((a) => a.name === agentType) : undefined;
+			if (agentType && !def) return fail(`Unknown subagent_type "${agentType}". Available: ${agents.map((a) => a.name).join(", ") || "none"}`);
 			const spec = resolveSpec(def, dispatchDefaults(ctx));
 			const runOptions = {
-				cwd: params.cwd ?? ctx.cwd,
+				cwd: source ? (source.cwd ?? ctx.cwd) : (params.cwd ?? ctx.cwd),
 				task: params.prompt,
 				systemPrompt: def?.systemPrompt,
 				model: spec.model,
@@ -257,7 +291,7 @@ export default function (pi: ExtensionAPI) {
 			};
 
 			if (!params.run_in_background) {
-				const result = await traced(params.subagent_type ?? "general-purpose", params.description, "", runOptions.cwd, (onTool) =>
+				const result = await traced(typeName, params.description, "", runOptions.cwd, (onTool) =>
 					runAgentProcess({
 						...runOptions,
 						onTool,
@@ -270,17 +304,19 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const job = newJob("agent", params.description);
-			const live = new LiveAgent(params.description, params.subagent_type);
-			live.resume = { cwd: runOptions.cwd, name: params.subagent_type ?? "general-purpose", model: spec.model, tools: def?.tools, systemPrompt: def?.systemPrompt };
+			if (source?.session) job.resumedFrom = { id: source.id, session: source.session };
+			const live = new LiveAgent(params.description, agentType);
+			live.resume = { cwd: runOptions.cwd, name: typeName, model: spec.model, tools: def?.tools, systemPrompt: def?.systemPrompt };
 			job.agents.push(live);
+			const session = job.resumedFrom ? { resumeSession: job.resumedFrom.session } : { sessionDir: path.join(job.dir, "session") };
 			job.done = (async () => {
 				const result = await semaphore.run(() =>
-					traced(params.subagent_type ?? "general-purpose", params.description, "", runOptions.cwd, (onTool) =>
+					traced(typeName, params.description, "", runOptions.cwd, (onTool) =>
 						runAgentProcess({
 							...runOptions,
 							onTool,
 							live,
-							sessionDir: path.join(job.dir, "session"),
+							...session,
 							signal: job.abort.signal,
 							onActivity: (a) => {
 								job.activity = a;
@@ -300,7 +336,7 @@ export default function (pi: ExtensionAPI) {
 				content: [
 					{
 						type: "text",
-						text: `Started background agent ${job.id} (${params.description}). It will report back as a follow-up message; end your turn now unless you have other independent work.`,
+						text: `Started background agent ${job.id} (${params.description})${source ? `, a resume of ${source.id} with its full context` : ""}. It will report back as a follow-up message; end your turn now unless you have other independent work.`,
 					},
 				],
 				details: { id: job.id },
@@ -517,6 +553,8 @@ export default function (pi: ExtensionAPI) {
 		if (job.inPane) return `${job.id} is already in a pane; to resume it again: pi --session ${file}`;
 		if (!live?.resume || !file) return live?.status === "starting" ? `${job.id} waits for a free slot and has no session yet` : `${job.id} has no saved session`;
 		if (!fs.existsSync(file)) return `${job.id} has not saved its session yet (pi writes it after the first message); try again in a moment`;
+		const writer = sessionWriter(file, sessionUsers(), job.id);
+		if (writer) return `${writer} uses this session now; two processes must not write the same session`;
 		job.inPane = true;
 		const resume = live.resume;
 		void (async () => {

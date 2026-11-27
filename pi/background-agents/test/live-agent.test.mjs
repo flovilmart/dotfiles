@@ -222,6 +222,23 @@ test('RPC runner: with sessionDir the child keeps a session and the agent knows 
   assert.equal(plain.live.sessionFile, undefined)
 })
 
+test('RPC runner: resumeSession continues the saved session and sends the prompt as given', async () => {
+  const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-session-'))
+  const first = run('plain task', { sessionDir })
+  await first.done
+  const file = first.live.sessionFile
+  const { live, done } = run('fix the finding', { resumeSession: file })
+  const r = await done
+  assert.equal(r.ok, true)
+  assert.equal(r.output, 'final, after 1 earlier lines') // the child loaded the first run's history
+  assert.equal(live.sessionFile, file)
+  assert.equal(live.entries[0].text, 'fix the finding')
+  const second = JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n')[1])
+  assert.deepEqual(second.args.slice(0, 4), ['--mode', 'rpc', '--session', file])
+  assert.equal(second.args.includes('--no-session'), false)
+  assert.equal(second.message, 'fix the finding')
+})
+
 test('RPC runner: a pop-out aborts the child, waits for it to exit, and is not a failure', async () => {
   const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-session-'))
   assert.equal(new LiveAgent('x').requestPopOut(), false) // not started: nothing to stop

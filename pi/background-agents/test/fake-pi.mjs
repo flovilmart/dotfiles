@@ -5,12 +5,15 @@
 //   "hang"    never settles (until an RPC abort, stdin closes or a signal arrives)
 // Otherwise: run a "bash" tool for up to 400 ms, take a steering message if one arrives, then answer.
 // With --session-dir it keeps a session file there, written after the first message, as pi does.
+// With --session <file> it appends to that file and says how many earlier lines it loaded.
 import fs from 'node:fs'
 import path from 'node:path'
 
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\n')
 const dirAt = process.argv.indexOf('--session-dir')
-const sessionFile = dirAt > 0 ? path.join(process.argv[dirAt + 1], 'fake-session.jsonl') : undefined
+const fileAt = process.argv.indexOf('--session')
+const sessionFile = fileAt > 0 ? process.argv[fileAt + 1] : dirAt > 0 ? path.join(process.argv[dirAt + 1], 'fake-session.jsonl') : undefined
+const earlier = fileAt > 0 ? fs.readFileSync(sessionFile, 'utf8').split('\n').filter(Boolean).length : 0
 const usage = { input: 1, output: 7, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 } }
 const assistant = (content, stopReason = 'stop') => ({ role: 'assistant', content, model: 'fake-model', usage, stopReason })
 
@@ -27,7 +30,7 @@ async function run(message) {
   send({ type: 'message_end', message: { role: 'user', content: message } })
   if (sessionFile) {
     fs.mkdirSync(path.dirname(sessionFile), { recursive: true })
-    fs.writeFileSync(sessionFile, JSON.stringify({ args: process.argv.slice(2) }) + '\n')
+    fs.appendFileSync(sessionFile, JSON.stringify({ args: process.argv.slice(2), message }) + '\n')
   }
   if (message.includes('dialog')) {
     send({ type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Allow?' })
@@ -52,7 +55,8 @@ async function run(message) {
       send({ type: 'queue_update', steering: [], followUp: [] })
       send({ type: 'message_end', message: { role: 'user', content: text } })
     }
-    send({ type: 'message_end', message: assistant([{ type: 'text', text: text ? `final, steered with: ${text}` : 'final' }]) })
+    const answer = text ? `final, steered with: ${text}` : earlier ? `final, after ${earlier} earlier lines` : 'final'
+    send({ type: 'message_end', message: assistant([{ type: 'text', text: answer }]) })
   }
   send({ type: 'agent_end', messages: [], willRetry: false })
   send({ type: 'agent_settled' })
