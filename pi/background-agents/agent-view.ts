@@ -4,6 +4,7 @@
  * - `browseJobs`    a list of this session's background jobs; Enter opens one.
  * - `AgentViewer`   the live transcript of one job with an input line. Enter sends a steering
  *                   message, which the child delivers after the tool calls of its current turn.
+ *                   ctrl+o pops an `Agent` job out into its own pi session in a Rex pane.
  *
  * Layout and key handling live here. What to show comes from `transcript.ts`, the data from
  * `live-agent.ts`. Needs pi's TUI, so it is exercised by running pi, not by `node --test`.
@@ -19,7 +20,7 @@ export interface JobView {
 	id: string;
 	kind: "agent" | "workflow";
 	label: string;
-	status: "running" | "completed" | "failed" | "cancelled";
+	status: "running" | "completed" | "failed" | "cancelled" | "popped";
 	/** The children of the job, oldest first. A workflow adds one per stage; an `Agent` job has one. */
 	agents: LiveAgent[];
 	/** One line for the list: state, time, usage. */
@@ -29,6 +30,8 @@ export interface JobView {
 export interface ViewerDeps {
 	/** Stop the whole job (kills its children). */
 	cancel(job: JobView): void;
+	/** Continue the job as its own pi session in a Rex pane. Returns why it cannot, or nothing. */
+	popOut(job: JobView): string | undefined;
 }
 
 const styleOf = (theme: Theme): Style => ({
@@ -160,6 +163,10 @@ export class AgentViewer implements Component, Focusable {
 					this.pinned = true;
 					this.scrollBack = 0;
 				}
+			} else if (matchesKey(data, Key.ctrl("o"))) {
+				const why = this.deps.popOut(this.job);
+				if (!why) return this.close();
+				this.say(`not popped out: ${why}`);
 			} else if (this.agent()?.active) this.input.handleInput(data);
 			else if (data.length === 1 && data >= " ") this.say(this.agent()?.status === "starting" ? "this agent has not started yet" : "this agent has already finished");
 		}
@@ -231,7 +238,7 @@ export class AgentViewer implements Component, Focusable {
 		out.push(rule("├", "┤"));
 		out.push(row(this.statusLine(agent, hidden)));
 		out.push(row(this.inputLine(agent, inner)));
-		out.push(rule("╰", "╯", this.style.dim("enter send · ↑↓ pgup pgdn scroll · end follow · tab agent · ctrl+x cancel job · esc back")));
+		out.push(rule("╰", "╯", this.style.dim("enter send · ↑↓ pgup pgdn scroll · end follow · tab agent · ctrl+o pop out · ctrl+x cancel job · esc back")));
 		return out;
 	}
 
@@ -258,6 +265,7 @@ export class AgentViewer implements Component, Focusable {
 		if (agent?.status === "starting") return s.dim("waiting for a free slot to start");
 		if (agent?.active) return s.dim(`running for ${formatDuration(Date.now() - agent.startedAt)} · type a message to steer it`);
 		if (agent?.status === "settled") return s.dim("finishing up · no more messages can be sent");
+		if (agent?.status === "popped") return s.dim("popped out: it continues in a Rex pane · esc to go back");
 		return s.dim("this agent has finished · esc to go back");
 	}
 
@@ -276,7 +284,7 @@ export async function openJobViewer(ctx: ExtensionContext, job: JobView, deps: V
 	);
 }
 
-const dot = (j: JobView) => (j.status === "running" ? "●" : j.status === "completed" ? "✓" : j.status === "cancelled" ? "■" : "✗");
+const dot = (j: JobView) => (j.status === "running" ? "●" : j.status === "completed" ? "✓" : j.status === "cancelled" ? "■" : j.status === "popped" ? "↗" : "✗");
 
 async function pickJob(ctx: ExtensionContext, jobs: JobView[]): Promise<string | null> {
 	const items: SelectItem[] = jobs.map((j) => ({ value: j.id, label: `${dot(j)} ${j.label}`, description: `${j.id} · ${j.describe()}` }));

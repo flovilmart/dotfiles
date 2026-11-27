@@ -17,6 +17,7 @@
  * - Command `/bg`     jump into a running job: `/bg` lists jobs, `/bg <id>` opens one, `/bg list` prints them.
  *                     The overlay shows the child's live transcript and sends it steering messages.
  *                     Needs the child in RPC mode (run-agent.ts `live`), so every background child has one.
+ *                     `/bg pop <id>` (ctrl+o in the overlay) continues an `Agent` job as its own pi session in a Rex pane.
  *
  * Agent definitions, model aliases and tool-name mapping come from the shared
  * `../lib/agents.ts`, so the shared Claude agent files work unchanged.
@@ -31,6 +32,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { type AgentConfig, discoverAgents, resolveModelAlias } from "../lib/agents.ts";
+import { openPane, rexContext } from "../lib/rex.ts";
 import { browseJobs, type JobView, openJobViewer, type ViewerDeps } from "./agent-view.ts";
 import { LiveAgent } from "./live-agent.ts";
 import { type AgentRunResult, addUsage, emptyUsage, runAgentProcess, Semaphore, type UsageStats } from "./run-agent.ts";
@@ -42,8 +44,9 @@ const MAX_CONCURRENCY = Number.parseInt(process.env.PI_BG_CONCURRENCY ?? "4", 10
 const AGENT_TIMEOUT_MS = Number.parseInt(process.env.PI_BG_AGENT_TIMEOUT_MIN ?? "60", 10) * 60_000;
 const INLINE_RESULT_CHARS = 40_000;
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const POPPED_MESSAGE = "You were moved from a background run to this interactive session. The owner is here now. Continue from where you stopped.";
 
-type JobStatus = "running" | "completed" | "failed" | "cancelled";
+type JobStatus = "running" | "completed" | "failed" | "cancelled" | "popped";
 
 interface Job {
 	id: string;
@@ -64,6 +67,8 @@ interface Job {
 	log: string[];
 	dir: string;
 	resultFile?: string;
+	/** A pane took over the session file. A second pane would write the same file. */
+	inPane?: boolean;
 }
 
 interface DispatchDefaults {
@@ -149,10 +154,13 @@ export default function (pi: ExtensionAPI) {
 		job.activity = undefined;
 		job.resultFile = path.join(job.dir, "result.md");
 		fs.writeFileSync(job.resultFile, body);
+		const session = job.agents[0]?.sessionFile;
 		fs.writeFileSync(
 			path.join(job.dir, "meta.json"),
-			JSON.stringify({ id: job.id, kind: job.kind, label: job.label, status, models: [...job.models], usage: job.usage, ms: job.endedAt - job.startedAt }, null, 2),
+			JSON.stringify({ id: job.id, kind: job.kind, label: job.label, status, session, models: [...job.models], usage: job.usage, ms: job.endedAt - job.startedAt }, null, 2),
 		);
+		const gone = "The owner popped this agent out into its own interactive pi session. It no longer runs in the background and will not report back here.";
+		const popped = status === "popped" ? [gone, `Session file: ${session}`, "", "Its last output:", ""] : [];
 		refreshStatus();
 		const inline = body.length > INLINE_RESULT_CHARS ? `${body.slice(0, INLINE_RESULT_CHARS)}\n\n[truncated, full text in ${job.resultFile}]` : body;
 		wake(
@@ -160,6 +168,7 @@ export default function (pi: ExtensionAPI) {
 			[
 				`Background ${job.kind} ${job.id} (${job.label}) ${status} in ${formatDuration(job.endedAt - job.startedAt)} · ${formatUsage(job.usage)}${modelNote(job)}`,
 				"",
+				...popped,
 				inline,
 				"",
 				`Full output: ${job.resultFile}`,
@@ -262,6 +271,7 @@ export default function (pi: ExtensionAPI) {
 
 			const job = newJob("agent", params.description);
 			const live = new LiveAgent(params.description, params.subagent_type);
+			live.resume = { cwd: runOptions.cwd, name: params.subagent_type ?? "general-purpose", model: spec.model, tools: def?.tools, systemPrompt: def?.systemPrompt };
 			job.agents.push(live);
 			job.done = (async () => {
 				const result = await semaphore.run(() =>
@@ -270,6 +280,7 @@ export default function (pi: ExtensionAPI) {
 							...runOptions,
 							onTool,
 							live,
+							sessionDir: path.join(job.dir, "session"),
 							signal: job.abort.signal,
 							onActivity: (a) => {
 								job.activity = a;
@@ -279,6 +290,7 @@ export default function (pi: ExtensionAPI) {
 				);
 				addUsage(job.usage, result.usage);
 				if (result.model) job.models.add(result.model);
+				if (result.poppedOut) return finish(job, "popped", result.output || "(no output yet)");
 				if (job.abort.signal.aborted && result.aborted) return finish(job, "cancelled", "(cancelled)");
 				if (!result.ok) return finish(job, "failed", `FAILED: ${result.error}`);
 				finish(job, "completed", result.output || "(no output)");
@@ -443,6 +455,7 @@ export default function (pi: ExtensionAPI) {
 		for (const s of job.stages) lines.push(`  ${s.status.padEnd(7)} ${s.label} (${s.agent})`);
 		for (const l of job.log.slice(-8)) lines.push(`  log: ${l}`);
 		if (job.resultFile) lines.push(`result: ${job.resultFile}`);
+		if (job.agents[0]?.sessionFile) lines.push(`session: ${job.agents[0].sessionFile}`);
 		return lines.join("\n");
 	};
 
@@ -494,7 +507,49 @@ export default function (pi: ExtensionAPI) {
 		agents: job.agents,
 		describe: () => stats(job),
 	});
-	const viewerDeps: ViewerDeps = { cancel: (view) => jobs.get(view.id)?.abort.abort() };
+	// Continue an `Agent` job as a pi session in a Rex pane; returns why it cannot. A running child is
+	// aborted and must exit first: two processes must never write the same session file.
+	const popOut = (ctx: ExtensionContext, job: Job): string | undefined => {
+		if (job.kind !== "agent") return "pop-out is not supported for workflows yet";
+		if (!rexContext()) return "pop-out needs Rex: run pi inside a Rex session (REX_SESSION and REX_BLOCK are unset)";
+		const live = job.agents[0];
+		const file = live?.sessionFile;
+		if (job.inPane) return `${job.id} is already in a pane; to resume it again: pi --session ${file}`;
+		if (!live?.resume || !file) return live?.status === "starting" ? `${job.id} waits for a free slot and has no session yet` : `${job.id} has no saved session`;
+		if (!fs.existsSync(file)) return `${job.id} has not saved its session yet (pi writes it after the first message); try again in a moment`;
+		job.inPane = true;
+		const resume = live.resume;
+		void (async () => {
+			if (job.status === "running") {
+				ctx.ui.notify(`Stopping ${job.id} to move it to a pane…`, "info");
+				live.requestPopOut();
+				await job.done;
+			}
+			const args = ["--session", file, "--name", resume.name];
+			if (resume.model) args.push("--model", resume.model);
+			if (resume.tools?.length) args.push("--tools", resume.tools.join(","));
+			if (resume.systemPrompt?.trim()) {
+				const sys = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pi-bg-popout-")), "system.md");
+				fs.writeFileSync(sys, resume.systemPrompt, { encoding: "utf-8", mode: 0o600 });
+				args.push("--append-system-prompt", sys);
+			}
+			if (job.status === "popped") args.push(POPPED_MESSAGE);
+			const block = await openPane(pi, { label: resume.name, cwd: resume.cwd, command: ["pi", ...args] });
+			ctx.ui.notify(`${job.id} continues in a Rex pane${block ? ` (block ${block})` : ""}. Session: ${file}`, "info");
+		})().catch((err) => {
+			job.inPane = false;
+			ctx.ui.notify(`${job.id}: ${String((err as Error)?.message ?? err)}. Resume it by hand: pi --session ${file}`, "error");
+		});
+		return undefined;
+	};
+
+	const viewerDeps = (ctx: ExtensionContext): ViewerDeps => ({
+		cancel: (view) => jobs.get(view.id)?.abort.abort(),
+		popOut: (view) => {
+			const job = jobs.get(view.id);
+			return job ? popOut(ctx, job) : `unknown job ${view.id}`;
+		},
+	});
 	const views = () => [...jobs.values()].map(viewOf);
 
 	const jumpIn = async (ctx: ExtensionContext, id?: string) => {
@@ -504,8 +559,8 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify(`Unknown background job ${id}. Known: ${[...jobs.keys()].join(", ") || "none"}`, "warning");
 			return;
 		}
-		if (job) await openJobViewer(ctx, viewOf(job), viewerDeps);
-		else await browseJobs(ctx, views, viewerDeps);
+		if (job) await openJobViewer(ctx, viewOf(job), viewerDeps(ctx));
+		else await browseJobs(ctx, views, viewerDeps(ctx));
 	};
 
 	// Other extensions (rex-agents: the left-arrow gesture) reach jobs through the shared bus.
@@ -525,9 +580,16 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("bg", {
-		description: "Jump into background agents: /bg (pick one), /bg <id> (open it), /bg list (print status)",
+		description: "Jump into background agents: /bg (pick one), /bg <id> (open it), /bg list (print status), /bg pop <id> (continue it in a Rex pane)",
 		handler: async (args, ctx) => {
 			const arg = (args ?? "").trim();
+			const [verb, id] = arg.split(/\s+/);
+			if (verb === "pop") {
+				const job = id ? jobs.get(id) : undefined;
+				const why = job ? popOut(ctx, job) : `Usage: /bg pop <id>. Known: ${[...jobs.keys()].join(", ") || "none"}`;
+				if (why) ctx.ui.notify(why, "warning");
+				return;
+			}
 			if (arg === "list" || !ctx.hasUI) {
 				const lines = [...jobs.values()].map((j) => describe(j, true));
 				ctx.ui.notify(lines.join("\n\n") || "No background jobs.", "info");

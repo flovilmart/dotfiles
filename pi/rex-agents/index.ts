@@ -25,9 +25,7 @@ import { CustomEditor, DynamicBorder, type ExtensionAPI, type ExtensionContext }
 import { Container, Key, matchesKey, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, discoverAgents } from "../lib/agents.ts";
-
-// Fallback when `rex` isn't on PATH in the shell pi spawns (Rex Beta on macOS).
-const REX_APP_BIN = "/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
+import { openPane, rex, rexContext } from "../lib/rex.ts";
 
 interface LaunchedAgent {
 	name: string;
@@ -39,34 +37,6 @@ interface LaunchedAgent {
 }
 
 const launched: LaunchedAgent[] = [];
-let rexBinCache: string | null = null;
-
-async function rexBin(pi: ExtensionAPI): Promise<string> {
-	if (rexBinCache) return rexBinCache;
-	try {
-		const r = await pi.exec("rex", ["--version"], { timeout: 4000 });
-		if (r.code === 0) {
-			rexBinCache = "rex";
-			return rexBinCache;
-		}
-	} catch {
-		// not on PATH; fall back to the app binary
-	}
-	rexBinCache = REX_APP_BIN;
-	return rexBinCache;
-}
-
-async function rex(pi: ExtensionAPI, args: string[], timeout = 10000) {
-	const bin = await rexBin(pi);
-	return pi.exec(bin, args, { timeout });
-}
-
-function rexContext(): { session: string; block: string } | null {
-	const session = process.env.REX_SESSION;
-	const block = process.env.REX_BLOCK;
-	if (!session || !block) return null;
-	return { session, block };
-}
 
 function findAgent(ctx: ExtensionContext, name: string): AgentConfig | undefined {
 	const { agents } = discoverAgents(ctx.cwd, "user");
@@ -128,38 +98,12 @@ async function launchAgent(
 	if ((agent.systemPrompt ?? "").trim()) piArgs.push("--append-system-prompt", sysPath);
 	piArgs.push(`Task: ${task}`);
 
-	const rexArgs = [
-		"split",
-		"-s",
-		rc.session,
-		"-b",
-		rc.block,
-		"--split",
-		opts?.split ?? "right",
-		"--ratio",
-		String(opts?.ratio ?? 45),
-		"--label",
-		agentName,
-		"--focus=false",
-		"--keep-open",
-		"--json",
-		"--",
-		"pi",
-		...piArgs,
-	];
-
-	const res = await rex(pi, rexArgs, 15000);
-	if (res.code !== 0) {
-		ctx.ui.notify(`rex split failed: ${(res.stderr || res.stdout || "").trim().slice(0, 200)}`, "error");
-		return undefined;
-	}
-
 	let blockId: string | undefined;
 	try {
-		const j = JSON.parse(res.stdout) as { block_ids?: string[]; blockIds?: string[] };
-		blockId = j.block_ids?.[0] ?? j.blockIds?.[0];
-	} catch {
-		// pane still launched; we just can't track/focus it
+		blockId = await openPane(pi, { label: agentName, command: ["pi", ...piArgs], split: opts?.split, ratio: opts?.ratio });
+	} catch (err) {
+		ctx.ui.notify((err as Error).message, "error");
+		return undefined;
 	}
 
 	launched.push({
@@ -178,7 +122,7 @@ async function launchAgent(
 interface BackgroundJob {
 	id: string;
 	label: string;
-	status: "running" | "completed" | "failed" | "cancelled";
+	status: "running" | "completed" | "failed" | "cancelled" | "popped";
 	describe(): string;
 }
 
@@ -223,7 +167,7 @@ async function showAgentsOverlay(pi: ExtensionAPI, ctx: ExtensionContext): Promi
 		};
 	});
 	for (const job of background) {
-		const dot = job.status === "running" ? "●" : job.status === "completed" ? "✓" : job.status === "cancelled" ? "■" : "✗";
+		const dot = job.status === "running" ? "●" : job.status === "completed" ? "✓" : job.status === "cancelled" ? "■" : job.status === "popped" ? "↗" : "✗";
 		items.push({ value: `bg:${job.id}`, label: `${dot} ${job.label}`, description: `background • ${job.describe()}` });
 	}
 

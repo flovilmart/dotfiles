@@ -33,6 +33,8 @@ export interface AgentRunOptions {
 	 * the run settles. Without it the child runs one-shot in JSON mode and nothing can reach it.
 	 */
 	live?: LiveAgent;
+	/** With `live`: keep the child's session in this directory instead of `--no-session`, so it can be resumed. */
+	sessionDir?: string;
 	/** Called when a bash call of the child ends, with its duration (for the timing log). */
 	onTool?: (timing: ToolTiming) => void;
 }
@@ -45,6 +47,8 @@ export interface AgentRunResult {
 	error?: string;
 	aborted: boolean;
 	timedOut: boolean;
+	/** The owner popped the agent out (`LiveAgent.requestPopOut`): the child stopped early, on purpose. */
+	poppedOut: boolean;
 	model?: string;
 	usage: UsageStats;
 	durationMs: number;
@@ -89,7 +93,8 @@ function lastAssistantText(messages: Msg[]): string {
 export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRunResult> {
 	const started = Date.now();
 	const live = options.live;
-	const args = live ? ["--mode", "rpc", "--no-session"] : ["--mode", "json", "-p", "--no-session"];
+	const session = live && options.sessionDir ? ["--session-dir", options.sessionDir] : ["--no-session"];
+	const args = live ? ["--mode", "rpc", ...session] : ["--mode", "json", "-p", "--no-session"];
 	if (options.model) args.push("--model", options.model);
 	if (options.thinking) args.push("--thinking", options.thinking);
 	if (options.noTools) args.push("--no-tools");
@@ -113,6 +118,7 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 	let errorMessage: string | undefined;
 	let aborted = false;
 	let timedOut = false;
+	let poppedOut = false;
 
 	const exitCode = await new Promise<number>((resolve) => {
 		const inv = piInvocation(args);
@@ -130,7 +136,7 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 		};
 		// Closing stdin makes an RPC child exit once it is idle. If it does not, kill it.
 		const endInput = () => {
-			if (!proc.stdin || proc.stdin.destroyed) return;
+			if (!proc.stdin || proc.stdin.destroyed || proc.stdin.writableEnded) return;
 			proc.stdin.end();
 			const t = setTimeout(() => {
 				if (proc.exitCode === null) proc.kill("SIGTERM");
@@ -143,8 +149,17 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 			live.attach((line) => {
 				if (!proc.stdin?.writable) throw new Error("the agent process is not running");
 				proc.stdin.write(`${line}\n`);
+			}, () => {
+				if (poppedOut) return;
+				poppedOut = true;
+				// pi answers `abort` once idle, then the child exits on closed stdin. Close it anyway after 10 s.
+				send({ type: "abort" });
+				const t = setTimeout(endInput, 10_000);
+				t.unref();
+				proc.on("close", () => clearTimeout(t));
 			});
 			send({ type: "prompt", message: taskMessage });
+			if (options.sessionDir) send({ type: "get_state" });
 		}
 
 		const handle = (line: string) => {
@@ -172,6 +187,14 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 			if (live && event.type === "response" && event.command === "prompt" && event.success === false) {
 				errorMessage = `prompt rejected: ${event.error ?? "unknown error"}`;
 				stopReason = "error";
+				endInput();
+				return;
+			}
+			if (live && event.type === "response" && event.command === "get_state") {
+				live.sessionFile = event.data?.sessionFile;
+				return;
+			}
+			if (live && poppedOut && event.type === "response" && event.command === "abort") {
 				endInput();
 				return;
 			}
@@ -242,8 +265,8 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 	if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
 
 	const output = lastAssistantText(messages);
-	const failed = exitCode !== 0 || stopReason === "error" || stopReason === "aborted" || aborted || timedOut;
-	live?.close(aborted ? "cancelled" : failed ? "failed" : "done");
+	const failed = !poppedOut && (exitCode !== 0 || stopReason === "error" || stopReason === "aborted" || aborted || timedOut);
+	live?.close(poppedOut ? "popped" : aborted ? "cancelled" : failed ? "failed" : "done");
 	return {
 		ok: !failed,
 		output,
@@ -252,6 +275,7 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 		error: failed ? errorMessage || stderr.trim().slice(-2000) || output || "(no output)" : undefined,
 		aborted,
 		timedOut,
+		poppedOut,
 		model,
 		usage,
 		durationMs: Date.now() - started,

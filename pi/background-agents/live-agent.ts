@@ -8,7 +8,16 @@
  * No pi imports: the model is plain data, so it is unit-tested offline (`test/live-agent.test.mjs`).
  */
 
-export type LiveStatus = "starting" | "running" | "settled" | "done" | "failed" | "cancelled";
+export type LiveStatus = "starting" | "running" | "settled" | "done" | "failed" | "cancelled" | "popped";
+
+/** What a pane needs to continue the agent as an interactive pi session. */
+export interface ResumeSpec {
+	cwd: string;
+	name: string;
+	model?: string;
+	tools?: string[];
+	systemPrompt?: string;
+}
 
 export type Entry =
 	| { kind: "task"; text: string }
@@ -61,8 +70,13 @@ export class LiveAgent {
 	/** When the child started to run; before that the agent waits in the queue. */
 	startedAt = Date.now();
 	endedAt?: number;
+	/** The child's session file, when it keeps one (`sessionDir`). Set by the runner. */
+	sessionFile?: string;
+	/** Set by `index.ts` for agents that can pop out into a pane. */
+	resume?: ResumeSpec;
 
 	private writer?: (line: string) => void;
+	private popOut?: () => void;
 	private readonly listeners = new Set<() => void>();
 	private sawUser = false;
 
@@ -79,7 +93,7 @@ export class LiveAgent {
 	}
 
 	get finished(): boolean {
-		return this.status === "done" || this.status === "failed" || this.status === "cancelled";
+		return this.status === "done" || this.status === "failed" || this.status === "cancelled" || this.status === "popped";
 	}
 
 	subscribe(listener: () => void): () => void {
@@ -104,22 +118,32 @@ export class LiveAgent {
 	}
 
 	/** Called by the runner once the child process runs. `write` sends one JSON line to its stdin. */
-	attach(write: (line: string) => void): void {
+	attach(write: (line: string) => void, popOut?: () => void): void {
 		this.writer = write;
+		this.popOut = popOut;
 		this.status = "running";
 		this.startedAt = Date.now();
 		this.changed();
 	}
 
 	/** Called by the runner when the process has exited. */
-	close(status: "done" | "failed" | "cancelled"): void {
+	close(status: "done" | "failed" | "cancelled" | "popped"): void {
 		this.writer = undefined;
+		this.popOut = undefined;
 		this.status = status;
 		this.endedAt = Date.now();
 		this.streaming = { text: "", thinking: "" };
 		this.queue = [];
 		for (const e of this.entries) if (e.kind === "tool" && e.status === "running") e.status = status === "done" ? "ok" : "error";
 		this.changed();
+	}
+
+	// Stop the running child so its session can continue in a pane: the runner aborts it, waits until
+	// it exits, and the run ends as `popped`. False when it does not run (nothing to stop).
+	requestPopOut(): boolean {
+		if (this.status !== "running" || !this.popOut) return false;
+		this.popOut();
+		return true;
 	}
 
 	/** Send a steering message. The child delivers it after the tool calls of its current turn. */

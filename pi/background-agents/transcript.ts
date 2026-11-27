@@ -108,6 +108,8 @@ function stateLabel(live: LiveAgent, s: Style): string {
 			return s.warn("■ cancelled");
 		case "failed":
 			return s.error("✗ failed");
+		case "popped":
+			return s.accent("↗ popped out");
 	}
 }
 

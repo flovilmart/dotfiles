@@ -2,9 +2,15 @@
 // A fake `pi --mode rpc` child for the runner tests. Behavior is picked by the task text:
 //   "dialog"  asks one extension dialog first and needs the "cancelled" answer to go on
 //   "reject"  rejects the prompt
-//   "hang"    never settles (until stdin closes or a signal arrives)
+//   "hang"    never settles (until an RPC abort, stdin closes or a signal arrives)
 // Otherwise: run a "bash" tool for up to 400 ms, take a steering message if one arrives, then answer.
+// With --session-dir it keeps a session file there, written after the first message, as pi does.
+import fs from 'node:fs'
+import path from 'node:path'
+
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\n')
+const dirAt = process.argv.indexOf('--session-dir')
+const sessionFile = dirAt > 0 ? path.join(process.argv[dirAt + 1], 'fake-session.jsonl') : undefined
 const usage = { input: 1, output: 7, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 } }
 const assistant = (content, stopReason = 'stop') => ({ role: 'assistant', content, model: 'fake-model', usage, stopReason })
 
@@ -12,18 +18,27 @@ let buf = ''
 let steering = null
 let onSteer = null
 let onUiAnswer = null
+let onAbort = null
 
 async function run(message) {
   send({ type: 'response', command: 'prompt', success: true })
   send({ type: 'agent_start' })
   send({ type: 'message_start', message: { role: 'user' } })
   send({ type: 'message_end', message: { role: 'user', content: message } })
+  if (sessionFile) {
+    fs.mkdirSync(path.dirname(sessionFile), { recursive: true })
+    fs.writeFileSync(sessionFile, JSON.stringify({ args: process.argv.slice(2) }) + '\n')
+  }
   if (message.includes('dialog')) {
     send({ type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Allow?' })
     const answer = await new Promise((r) => (onUiAnswer = r))
     send({ type: 'message_end', message: assistant([{ type: 'text', text: `dialog answered: ${JSON.stringify(answer)}` }]) })
   } else if (message.includes('hang')) {
-    await new Promise(() => {})
+    const answer = await new Promise((r) => (onAbort = r))
+    send({ type: 'message_end', message: assistant([{ type: 'text', text: 'stopped by abort' }], 'aborted') })
+    send({ type: 'agent_end', messages: [], willRetry: false })
+    // pi also sends agent_settled first; left out so the test covers the abort answer alone.
+    return answer()
   } else {
     const call = { type: 'toolCall', id: 'call-1', name: 'bash', arguments: { command: 'sleep 1' } }
     send({ type: 'message_start', message: { role: 'assistant' } })
@@ -55,6 +70,13 @@ function onLine(line) {
     onSteer?.(cmd.message)
   } else if (cmd.type === 'extension_ui_response') {
     onUiAnswer?.(cmd)
+  } else if (cmd.type === 'get_state') {
+    send({ type: 'response', command: 'get_state', success: true, data: { sessionFile, sessionId: 'fake' } })
+  } else if (cmd.type === 'abort') {
+    // Like pi: answer only once the run is idle.
+    const answer = () => send({ type: 'response', command: 'abort', success: true })
+    if (onAbort) onAbort(answer)
+    else answer()
   }
 }
 

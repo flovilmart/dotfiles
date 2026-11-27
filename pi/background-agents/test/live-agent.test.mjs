@@ -208,6 +208,37 @@ test('RPC runner: abort kills the child and marks the agent cancelled', async ()
   assert.equal(live.status, 'cancelled')
 })
 
+test('RPC runner: with sessionDir the child keeps a session and the agent knows its file', async () => {
+  const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-session-'))
+  const { live, done } = run('plain task', { sessionDir })
+  const r = await done
+  assert.equal(r.ok, true)
+  assert.equal(live.sessionFile, path.join(sessionDir, 'fake-session.jsonl'))
+  const { args } = JSON.parse(fs.readFileSync(live.sessionFile, 'utf8'))
+  assert.deepEqual(args.slice(0, 4), ['--mode', 'rpc', '--session-dir', sessionDir])
+  assert.equal(args.includes('--no-session'), false)
+  const plain = run('plain task')
+  await plain.done
+  assert.equal(plain.live.sessionFile, undefined)
+})
+
+test('RPC runner: a pop-out aborts the child, waits for it to exit, and is not a failure', async () => {
+  const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-session-'))
+  assert.equal(new LiveAgent('x').requestPopOut(), false) // not started: nothing to stop
+  const { live, done } = run('hang forever', { sessionDir })
+  await until(() => live.active && live.sessionFile)
+  assert.equal(live.requestPopOut(), true)
+  const r = await done
+  assert.equal(r.poppedOut, true)
+  assert.equal(r.ok, true)
+  assert.equal(r.aborted, false)
+  assert.equal(r.exitCode, 0) // closed by the abort answer, not killed
+  assert.equal(r.output, 'stopped by abort')
+  assert.equal(live.status, 'popped')
+  assert.equal(live.finished, true)
+  assert.equal(live.requestPopOut(), false) // finished: the session file is already free
+})
+
 test('RPC runner: the timeout fails the run', async () => {
   const { live, done } = run('hang forever', { timeoutMs: 300 })
   const r = await done

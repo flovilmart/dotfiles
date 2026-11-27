@@ -7,7 +7,7 @@ Non-blocking sub-agents and saved workflows for pi. Claude Code is unaffected: n
 | `Agent` | Claude-compatible `{ description, prompt, subagent_type, run_in_background }`. In the background it returns at once; the session is woken with the report when the child finishes. |
 | `Workflow` | `{ scriptPath, args, resumeFromRunId }`. Runs `~/.claude/workflows/*.js` unchanged (`args`, `agent`, `parallel`, `phase`, `log`). Always background. Finished stages are cached per run id. |
 | `AgentJobs` | `list`, `status <id>`, `wait [id]`, `cancel <id>`, `result <id>`. |
-| `/bg` | jump into a running job (see below). `/bg list` prints every job. |
+| `/bg` | jump into a running job (see below). `/bg list` prints every job. `/bg pop <id>` moves an agent to a Rex pane. |
 
 Why: pi's inline `subagent` tool blocks the caller's turn, and every wait longer than the prompt-cache TTL makes the next turn rewrite the whole context. Measured on two coordinator sessions: 36 and 146 minutes blocked in `subagent`.
 
@@ -23,10 +23,22 @@ The overlay shows the live transcript of the child: its task, its text, each too
 | `↑` `↓` `PgUp` `PgDn` `Home` | Scroll. The view stays where it is while new output arrives. |
 | `End` | Follow the live output again. |
 | `Tab` | Next stage of a workflow. |
+| `Ctrl+O` | Pop the agent out into a Rex pane (see below). |
 | `Ctrl+X` twice | Cancel the whole job. |
 | `Esc` | Back to the list. The agent keeps running. |
 
 When the job ends, its report to the parent session lists the messages that a human sent. The parent model then knows that the agent did not work alone.
+
+## Pop an agent out into a Rex pane
+
+`/bg pop <id>`, or `Ctrl+O` in the overlay, continues a background `Agent` as a normal interactive pi session in a Rex pane next to yours, with its full context. You take it over there.
+
+- A running agent is stopped first: the runner sends it the RPC `abort`, waits until it is idle, closes its stdin and waits for it to exit. The job ends as `popped`, never `failed`. The parent session is woken with the session file and the agent's last output, and is told that the agent no longer reports back.
+- The pane runs `pi --session <file> --name <agent>` with the agent's model, tools and system prompt, in the agent's working directory. A popped running agent gets one first message that tells it the owner took over. A finished agent (done, failed or cancelled) resumes without one.
+- One writer per session file: the pane starts only after the headless child has exited, and a job opens at most one pane. To reopen it later, run `pi --session <file>` yourself.
+- Each background agent keeps its session in `~/.pi/agent/background-agents/<id>/session/`. `meta.json` (`session`) and `AgentJobs status <id>` show the file.
+
+Limits: it needs pi inside Rex (`REX_SESSION`, `REX_BLOCK`). Only `Agent` jobs pop out; workflow stages and foreground agents keep `--no-session`. pi writes the session file after the first message, so an agent that has not started yet cannot pop out.
 
 How it works
 - A background child runs as `pi --mode rpc` and the parent keeps its stdin. Foreground `Agent` calls still run one-shot in JSON mode.
@@ -39,7 +51,7 @@ Details
 - Agents, model aliases (`sonnet`, `opus`, per-agent pi overrides) and tool names come from `../lib/agents.ts`.
 - Structured output (`schema`): the agent is asked for one fenced JSON block, which is parsed and checked for required keys and enums; one tool-less repair pass runs if it does not parse. A stage that still fails returns `null`, which the scripts treat as `FAILED`.
 - At most `PI_BG_CONCURRENCY` (4) children run at once; each is killed after `PI_BG_AGENT_TIMEOUT_MIN` (60) minutes.
-- Results and stage caches live in `~/.pi/agent/background-agents/<id>/` (`result.md`, `meta.json`, `stages.json`).
+- Results, stage caches and agent sessions live in `~/.pi/agent/background-agents/<id>/` (`result.md`, `meta.json`, `stages.json`, `session/`).
 - Children set `PI_BG_AGENTS_CHILD=1` and do not load this extension, so they cannot recurse.
 - Children load no hooks, so the runner times each bash call from the child's event stream and appends one line to `~/.claude/agent-workflow/timing.jsonl` (`timing-log.ts`; `PI_BG_TIMING_LOG` overrides the path). `nu ~/.claude/skills/agent-workflow/scripts/timing.nu` turns it into time per stage and per kind of check.
 - Jobs are killed on `session_shutdown`. After a restart, resume a workflow with `resumeFromRunId`.
