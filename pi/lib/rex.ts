@@ -1,9 +1,10 @@
 /** Rex helpers shared by the extensions: find the `rex` binary, run it, open a pane next to this one. */
 
+import * as fs from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-// Fallback when `rex` isn't on PATH in the shell pi spawns (Rex Beta on macOS).
-const REX_APP_BIN = "/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
+// Fallbacks when `rex` isn't on PATH in the shell pi spawns: the app bundles, first one that exists.
+const REX_APP_BINS = ["Rex", "Rex Beta"].map((app) => `/Applications/${app}.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex`);
 
 let rexBinCache: string | null = null;
 
@@ -16,9 +17,11 @@ async function rexBin(pi: ExtensionAPI): Promise<string> {
 			return rexBinCache;
 		}
 	} catch {
-		// not on PATH; fall back to the app binary
+		// not on PATH; fall back to an app binary
 	}
-	rexBinCache = REX_APP_BIN;
+	const found = REX_APP_BINS.find((bin) => fs.existsSync(bin));
+	if (!found) throw new Error(`rex not found: put it on PATH, or install Rex in /Applications (looked in ${REX_APP_BINS.join(", ")})`);
+	rexBinCache = found;
 	return rexBinCache;
 }
 
