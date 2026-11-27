@@ -41,6 +41,7 @@ Details
 - At most `PI_BG_CONCURRENCY` (4) children run at once; each is killed after `PI_BG_AGENT_TIMEOUT_MIN` (60) minutes.
 - Results and stage caches live in `~/.pi/agent/background-agents/<id>/` (`result.md`, `meta.json`, `stages.json`).
 - Children set `PI_BG_AGENTS_CHILD=1` and do not load this extension, so they cannot recurse.
+- Children load no hooks, so the runner times each bash call from the child's event stream and appends one line to `~/.claude/agent-workflow/timing.jsonl` (`timing-log.ts`; `PI_BG_TIMING_LOG` overrides the path). `nu ~/.claude/skills/agent-workflow/scripts/timing.nu` turns it into time per stage and per kind of check.
 - Jobs are killed on `session_shutdown`. After a restart, resume a workflow with `resumeFromRunId`.
 
 Install: `install.sh` links every `pi/<name>/` folder into `~/.pi/agent/extensions/<name>`.

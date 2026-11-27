@@ -34,6 +34,7 @@ import { type AgentConfig, discoverAgents, resolveModelAlias } from "../lib/agen
 import { browseJobs, type JobView, openJobViewer, type ViewerDeps } from "./agent-view.ts";
 import { LiveAgent } from "./live-agent.ts";
 import { type AgentRunResult, addUsage, emptyUsage, runAgentProcess, Semaphore, type UsageStats } from "./run-agent.ts";
+import { appendTiming, type ToolTiming } from "./timing-log.ts";
 import { parseStructured, repairTask, schemaInstruction } from "./structured.ts";
 import { runWorkflowSource, type StageCache } from "./workflow-runtime.ts";
 
@@ -113,11 +114,12 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	// Claude-style SubagentStart/SubagentStop for the claude-compat hooks extension.
-	const traced = async (agentType: string, run: () => Promise<AgentRunResult>): Promise<AgentRunResult> => {
+	const traced = async (agentType: string, label: string, phase: string, cwd: string, run: (onTool: (t: ToolTiming) => void) => Promise<AgentRunResult>): Promise<AgentRunResult> => {
 		const agent_id = crypto.randomUUID().replace(/-/g, "").slice(0, 17);
+		const onTool = (t: ToolTiming) => appendTiming({ agent_id, agent_type: agentType, label, phase, cwd }, t);
 		pi.events.emit("claude-compat:subagent", { phase: "start", agent_id, agent_type: agentType });
 		try {
-			const r = await run();
+			const r = await run(onTool);
 			pi.events.emit("claude-compat:subagent", { phase: "stop", agent_id, agent_type: agentType, last_assistant_message: r.output });
 			return r;
 		} catch (e) {
@@ -246,9 +248,10 @@ export default function (pi: ExtensionAPI) {
 			};
 
 			if (!params.run_in_background) {
-				const result = await traced(params.subagent_type ?? "general-purpose", () =>
+				const result = await traced(params.subagent_type ?? "general-purpose", params.description, "", runOptions.cwd, (onTool) =>
 					runAgentProcess({
 						...runOptions,
+						onTool,
 						signal,
 						onActivity: (a) => onUpdate?.({ content: [{ type: "text", text: `(${a}...)` }], details: {} }),
 					}),
@@ -262,9 +265,10 @@ export default function (pi: ExtensionAPI) {
 			job.agents.push(live);
 			job.done = (async () => {
 				const result = await semaphore.run(() =>
-					traced(params.subagent_type ?? "general-purpose", () =>
+					traced(params.subagent_type ?? "general-purpose", params.description, "", runOptions.cwd, (onTool) =>
 						runAgentProcess({
 							...runOptions,
+							onTool,
 							live,
 							signal: job.abort.signal,
 							onActivity: (a) => {
@@ -358,7 +362,7 @@ export default function (pi: ExtensionAPI) {
 				};
 				const live = new LiveAgent(options.label ?? options.agentType ?? "agent", options.agentType);
 				job.agents.push(live);
-				const result = await semaphore.run(() => traced(options.agentType ?? "general-purpose", () => runAgentProcess({ ...base, task, live, onActivity: (a) => (job.activity = `${options.label ?? options.agentType}: ${a}`) })));
+				const result = await semaphore.run(() => traced(options.agentType ?? "general-purpose", options.label ?? options.agentType ?? "agent", job.phase ?? "", base.cwd, (onTool) => runAgentProcess({ ...base, task, live, onTool, onActivity: (a) => (job.activity = `${options.label ?? options.agentType}: ${a}`) })));
 				account(result);
 				if (!result.ok) {
 					job.log.push(`${options.label ?? options.agentType} failed: ${result.error}`);

@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { LiveAgent } from "./live-agent.ts";
+import type { ToolTiming } from "./timing-log.ts";
 
 export interface UsageStats {
 	input: number;
@@ -32,6 +33,8 @@ export interface AgentRunOptions {
 	 * the run settles. Without it the child runs one-shot in JSON mode and nothing can reach it.
 	 */
 	live?: LiveAgent;
+	/** Called when a bash call of the child ends, with its duration (for the timing log). */
+	onTool?: (timing: ToolTiming) => void;
 }
 
 export interface AgentRunResult {
@@ -120,6 +123,7 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 			env: { ...process.env, PI_BG_AGENTS_CHILD: "1" },
 		});
 		let buffer = "";
+		const bashStarts = new Map<string, { at: number; command: string }>();
 
 		const send = (cmd: object) => {
 			if (proc.stdin?.writable) proc.stdin.write(`${JSON.stringify(cmd)}\n`);
@@ -152,6 +156,13 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 				return;
 			}
 			live?.ingest(event);
+			if (event.type === "tool_execution_start" && event.toolName === "bash") {
+				bashStarts.set(event.toolCallId, { at: Date.now(), command: String(event.args?.command ?? "") });
+			} else if (event.type === "tool_execution_end" && bashStarts.has(event.toolCallId)) {
+				const start = bashStarts.get(event.toolCallId)!;
+				bashStarts.delete(event.toolCallId);
+				options.onTool?.({ tool: "bash", command: start.command, ms: Date.now() - start.at, error: event.isError === true });
+			}
 			if (event.type === "extension_ui_request") {
 				// RPC mode turns dialogs into requests that block until answered. Json mode had no UI and
 				// every dialog took its default, so answer "cancelled" to keep that behavior.

@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { LiveAgent } from '../live-agent.ts'
 import { runAgentProcess } from '../run-agent.ts'
+import { appendTiming } from '../timing-log.ts'
 import { liveSummary, plainStyle, summarizeArgs, transcriptLines } from '../transcript.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -158,6 +161,32 @@ test('RPC runner: dialogs from the child are answered "cancelled", as in json mo
   const r = await done
   assert.equal(r.ok, true)
   assert.match(r.output, /dialog answered: .*"cancelled":true/)
+})
+
+test('RPC runner: onTool gets the command and the duration of each bash call', async () => {
+  const timings = []
+  const { done } = run('do it', { onTool: (t) => timings.push(t) })
+  await done
+  assert.equal(timings.length, 1)
+  assert.equal(timings[0].tool, 'bash')
+  assert.equal(timings[0].command, 'sleep 1')
+  assert.equal(timings[0].error, false)
+  assert.ok(timings[0].ms >= 300 && timings[0].ms < 3000, `ms was ${timings[0].ms}`)
+})
+
+test('timing log: one JSON line per call, the command cut at 300 characters, never throws', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'timing-'))
+  process.env.PI_BG_TIMING_LOG = path.join(dir, 'sub', 'timing.jsonl')
+  const trace = { agent_id: 'a1', agent_type: 'verifier', label: 'verify r1', phase: 'Verify', cwd: '/w/tato-wt1' }
+  appendTiming(trace, { tool: 'bash', command: 'x'.repeat(500), ms: 1234, error: false })
+  appendTiming(trace, { tool: 'bash', command: 'pnpm turbo run lint', ms: 5, error: true })
+  const lines = fs.readFileSync(process.env.PI_BG_TIMING_LOG, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  assert.equal(lines.length, 2)
+  assert.equal(lines[0].command.length, 300)
+  assert.deepEqual({ ...lines[1], ts: undefined }, { ts: undefined, ...trace, tool: 'bash', command: 'pnpm turbo run lint', ms: 5, error: true })
+  process.env.PI_BG_TIMING_LOG = '/dev/null/not-a-dir/timing.jsonl'
+  appendTiming(trace, { tool: 'bash', command: 'ls', ms: 1, error: false })
+  delete process.env.PI_BG_TIMING_LOG
 })
 
 test('RPC runner: a rejected prompt is a failure, not a hang', async () => {
