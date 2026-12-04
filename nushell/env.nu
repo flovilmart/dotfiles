@@ -46,6 +46,7 @@ $env.NUPM_HOME = ($env.HOME | path join ".config" | path join "nupm")
 
 $env.PATH = (
     [
+        ("/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS"),
         ($env.NUPM_HOME | path join "scripts"),
         "/usr/local/opt/kubernetes-cli@1.22/bin",
         ($env.HOME | path join ".volta" "bin"),

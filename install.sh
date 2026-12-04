@@ -28,6 +28,7 @@ base()  {
   brew_bundle
   dotfiles
   nushell
+  secrets
   starship
   vim
   tmux_plugins
@@ -245,6 +246,16 @@ nushell() {
   # skipped by nushell when ~/.claude is absent), machine-specific modules are files you add.
   mkdir -p "${NU_CONFIG_DIR}/autoload"
   ln -sfn "${HOME}/.claude/nu/shell/autoload.nu" "${NU_CONFIG_DIR}/autoload/00-dotclaude.nu"
+}
+
+# Varlock profiles (see nushell/modules/secrets.nu): one file per profile in ~/.config/varlock.
+# personal.env is in git. It holds the schema and Keychain references, never a value. The
+# Keychain items are not in git. On a new machine, create each one:
+#   varlock keychain set GITHUB_TOKEN --profile personal --project personal
+# work.env is not in git, since it names company vaults. Create it by hand on that laptop.
+secrets() {
+  mkdir -p ${HOME}/.config/varlock
+  ln -sfn $(pwd)/varlock/personal.env ${HOME}/.config/varlock/personal.env
 }
 
 starship() {

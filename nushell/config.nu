@@ -108,3 +108,4 @@ use gh.nu
 use terraform.nu
 use plexer.nu
 use pi.nu
+use secrets.nu *
