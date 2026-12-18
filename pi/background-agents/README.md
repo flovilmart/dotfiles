@@ -35,10 +35,23 @@ When the job ends, its report to the parent session lists the messages that a hu
 
 - A running agent is stopped first: the runner sends it the RPC `abort`, waits until it is idle, closes its stdin and waits for it to exit. The job ends as `popped`, never `failed`. The parent session is woken with the session file and the agent's last output, and is told that the agent no longer reports back.
 - The pane runs `pi --session <file> --name <agent>` with the agent's model, tools and system prompt, in the agent's working directory. A popped running agent gets one first message that tells it the owner took over. A finished agent (done, failed or cancelled) resumes without one.
-- One writer per session file: the pane starts only after the headless child has exited, and a job opens at most one pane. To reopen it later, run `pi --session <file>` yourself.
+- One writer per session file: the pane starts only after the headless child has exited, and a job opens at most one pane. To reopen it later, run `pi --session <file>` yourself. To hand the agent back to the background, see the next section.
 - Each background agent keeps its session in `~/.pi/agent/background-agents/<id>/session/`. `meta.json` (`session`) and `AgentJobs status <id>` show the file.
 
 Limits: it needs pi inside Rex (`REX_SESSION`, `REX_BLOCK`). Only `Agent` jobs pop out; workflow stages and foreground agents keep `--no-session`. pi writes the session file after the first message, so an agent that has not started yet cannot pop out.
+
+## Hand a popped agent back (`/bg attach`)
+
+A popped agent no longer reports to the conductor. `/bg attach <id> [message]` starts it again as a background job on the same session, with its full context, so its next report wakes the conductor.
+
+1. Work in the pane. You can change the model there with `/model`.
+2. Quit pi in the pane (`/quit` or `Ctrl+D`). `/bg attach` refuses while a pi process still uses the session file, because two processes must not write one session. `ps` decides this. If `ps` fails, pi assumes the pane is open.
+3. In the conductor session, run `/bg attach <id>` or `/bg attach <id> <what the agent must do next>`.
+
+- The new job has a new id and `resumedFrom: <id>`. The old job stays `popped` and its flag in memory is cleared, so the new job can pop out again.
+- The agent keeps the model and the thinking level that its session ended on (the last `model_change` and `thinking_level_change` entries). A model that you chose in the pane stays, and the agent file does not override it. This is the only difference from `Agent({ resume })`, which resolves the model as for a fresh run.
+- The agent gets one first message: the owner is done, read what changed, continue, report as usual. Your text is added to it.
+- It works after a restart of pi too: the job is read from its `meta.json`.
 
 ## Resume a finished agent
 
@@ -46,7 +59,7 @@ Limits: it needs pi inside Rex (`REX_SESSION`, `REX_BLOCK`). Only `Agent` jobs p
 
 - The agent type, its system prompt and tools, and the working directory come from the first job (`subagent_type` and `cwd` are ignored). The model is resolved as for a fresh run.
 - The first job is found in memory, else in its `meta.json` (`session`, `cwd`, `agentType`, `model`, `resumedFrom`), so it can be resumed after a restart of pi.
-- One writer per session file. `resume` is refused when: the job is unknown; it is a workflow; it still runs; it is in a pane (or ended `popped`); another running job or a pane of this session uses the same session file; it has no saved session (it ran before sessions were kept); or the file is gone. Pop-out is refused while another job uses the file.
+- One writer per session file. `resume` is refused when: the job is unknown; it is a workflow; it still runs; it was popped and its pane still runs pi on the session (a popped job whose pane is closed can be resumed: see `/bg attach`); another running job or a pane of this session uses the same session file; it has no saved session (it ran before sessions were kept); or the file is gone. Pop-out is refused while another job uses the file.
 
 Limits: it needs `run_in_background`. pi checks only the jobs of its own session: do not resume the same job from two pi sessions at once.
 

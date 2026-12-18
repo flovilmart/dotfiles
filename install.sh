@@ -110,11 +110,16 @@ pi() {
 	# a generated copy whose frontmatter model: line is rewritten. Include a :off
 	# thinking suffix for models the subagent extension would otherwise run with a
 	# default thinking level they reject.
-	pi_agent_model security-reviewer "mistral/mistral-large-4:off"
+	pi_agent_model security-reviewer "anthropic/claude-sonnet-5-5"
 	# Fable is a pi-catalog Anthropic model Claude Code may not expose; keep it
 	# pi-only so the shared file stays Claude-valid (opus). slice-planner runs once
 	# per stack and is high-leverage, so it gets the premium frontier model.
 	pi_agent_model slice-planner "anthropic/claude-fable-5-1"
+	# implementer runs on Gemini 4 Neon through Vertex (pi-only; Claude Code keeps opus). This is an
+	# experiment: compare cost, cache hits and diff quality against opus, then keep or remove it.
+	# The :high suffix is required: settings defaultThinkingLevel is xhigh, and pi has no
+	# xhigh mapping for Gemini 4 models, so every dispatch would fail without it.
+	pi_agent_model implementer "google-vertex/gemini-4-neon:high"
 }
 
 # Rewrite only the frontmatter `model:` line of a dotclaude agent into a pi copy.

@@ -37,7 +37,7 @@ import { type AgentConfig, discoverAgents, resolveModelAlias } from "../lib/agen
 import { openPane, rexContext } from "../lib/rex.ts";
 import { browseJobs, type JobView, openJobViewer, type ViewerDeps } from "./agent-view.ts";
 import { LiveAgent } from "./live-agent.ts";
-import { readMeta, type ResumeSource, type SessionUser, sessionWriter, whyNotResume } from "./resume.ts";
+import { lastModelOf, paneOpen, readMeta, type ResumeSource, type SessionUser, sessionWriter, whyNotResume } from "./resume.ts";
 import { type AgentRunResult, addUsage, emptyUsage, runAgentProcess, Semaphore, type UsageStats } from "./run-agent.ts";
 import { appendTiming, type ToolTiming } from "./timing-log.ts";
 import { parseStructured, repairTask, schemaInstruction } from "./structured.ts";
@@ -47,9 +47,22 @@ const MAX_CONCURRENCY = Number.parseInt(process.env.PI_BG_CONCURRENCY ?? "4", 10
 const AGENT_TIMEOUT_MS = Number.parseInt(process.env.PI_BG_AGENT_TIMEOUT_MIN ?? "60", 10) * 60_000;
 const INLINE_RESULT_CHARS = 40_000;
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const ATTACH_MESSAGE =
+	"The owner finished in the interactive session and handed you back to the conductor, which runs you in the background again. Read what changed since your last step (the transcript, git status, git log), then continue the task and finish with your normal report.";
 const POPPED_MESSAGE = "You were moved from a background run to this interactive session. The owner is here now. Continue from where you stopped.";
 
 type JobStatus = "running" | "completed" | "failed" | "cancelled" | "popped";
+
+/** What the Agent tool takes. `keepModel` is for `/bg attach`: keep the model the session ended on. */
+interface AgentParams {
+	description: string;
+	prompt: string;
+	subagent_type?: string;
+	run_in_background?: boolean;
+	cwd?: string;
+	resume?: string;
+	keepModel?: boolean;
+}
 
 interface Job {
 	id: string;
@@ -169,7 +182,7 @@ export default function (pi: ExtensionAPI) {
 			path.join(job.dir, "meta.json"),
 			JSON.stringify({ id: job.id, kind: job.kind, label: job.label, status, session, ...agent, models: [...job.models], usage: job.usage, ms: job.endedAt - job.startedAt }, null, 2),
 		);
-		const gone = "The owner popped this agent out into its own interactive pi session. It no longer runs in the background and will not report back here.";
+		const gone = `The owner popped this agent out into its own interactive pi session. It no longer runs in the background and will not report back here. To hand it back, the owner quits pi in the pane and runs /bg attach ${job.id} here.`;
 		const popped = status === "popped" ? [gone, `Session file: ${session}`, "", "Its last output:", ""] : [];
 		refreshStatus();
 		const inline = body.length > INLINE_RESULT_CHARS ? `${body.slice(0, INLINE_RESULT_CHARS)}\n\n[truncated, full text in ${job.resultFile}]` : body;
@@ -235,6 +248,97 @@ export default function (pi: ExtensionAPI) {
 
 	// ---------------------------------------------------------------- Agent
 
+	// Start an Agent job, or resume a finished or popped one. The Agent tool and `/bg attach` both call it.
+	const startAgent = async (params: AgentParams, signal: AbortSignal | undefined, onUpdate: ((update: unknown) => void) | undefined, ctx: ExtensionContext) => {
+		const fail = (text: string) => ({ content: [{ type: "text" as const, text }], details: {}, isError: true });
+		let source: ResumeSource | undefined;
+		if (params.resume) {
+			if (!params.run_in_background) return fail("resume needs run_in_background: true");
+			source = sourceOf(params.resume);
+			const why = whyNotResume(params.resume, source, sessionUsers(), fs.existsSync, paneOpen);
+			if (why) return fail(`Cannot resume: ${why}`);
+		}
+		// A resume keeps the agent type and the working directory of the source job.
+		const agentType = source ? source.agentType : params.subagent_type;
+		const typeName = agentType ?? "general-purpose";
+		const agents = discoverAgents(ctx.cwd, "user").agents;
+		const def = agentType ? agents.find((a) => a.name === agentType) : undefined;
+		if (agentType && !def) return fail(`Unknown subagent_type "${agentType}". Available: ${agents.map((a) => a.name).join(", ") || "none"}`);
+		const spec = resolveSpec(def, dispatchDefaults(ctx));
+		// A handed-back agent keeps the model it ended on, also when the owner switched it with /model in the pane.
+		if (params.keepModel && source?.session) {
+			const last = lastModelOf(source.session);
+			if (last.model) spec.model = last.model;
+			if (last.thinking) spec.thinking = last.thinking;
+		}
+		const runOptions = {
+			cwd: source ? (source.cwd ?? ctx.cwd) : (params.cwd ?? ctx.cwd),
+			task: params.prompt,
+			systemPrompt: def?.systemPrompt,
+			model: spec.model,
+			thinking: spec.thinking,
+			tools: def?.tools,
+			timeoutMs: AGENT_TIMEOUT_MS,
+		};
+
+		if (!params.run_in_background) {
+			const result = await traced(typeName, params.description, "", runOptions.cwd, (onTool) =>
+				runAgentProcess({
+					...runOptions,
+					onTool,
+					signal,
+					onActivity: (a) => onUpdate?.({ content: [{ type: "text", text: `(${a}...)` }], details: {} }),
+				}),
+			);
+			const text = result.ok ? result.output || "(no output)" : `Agent failed: ${result.error}`;
+			return { content: [{ type: "text", text }], details: { usage: result.usage }, isError: !result.ok };
+		}
+
+		// The pane is closed (whyNotResume checked): the new job writes the session now.
+		if (params.resume) {
+			const old = jobs.get(params.resume);
+			if (old) old.inPane = false;
+		}
+		const job = newJob("agent", params.description);
+		if (source?.session) job.resumedFrom = { id: source.id, session: source.session };
+		const live = new LiveAgent(params.description, agentType);
+		live.resume = { cwd: runOptions.cwd, name: typeName, model: spec.model, tools: def?.tools, systemPrompt: def?.systemPrompt };
+		job.agents.push(live);
+		const session = job.resumedFrom ? { resumeSession: job.resumedFrom.session } : { sessionDir: path.join(job.dir, "session") };
+		job.done = (async () => {
+			const result = await semaphore.run(() =>
+				traced(typeName, params.description, "", runOptions.cwd, (onTool) =>
+					runAgentProcess({
+						...runOptions,
+						onTool,
+						live,
+						...session,
+						signal: job.abort.signal,
+						onActivity: (a) => {
+							job.activity = a;
+						},
+					}),
+				),
+			);
+			addUsage(job.usage, result.usage);
+			if (result.model) job.models.add(result.model);
+			if (result.poppedOut) return finish(job, "popped", result.output || "(no output yet)");
+			if (job.abort.signal.aborted && result.aborted) return finish(job, "cancelled", "(cancelled)");
+			if (!result.ok) return finish(job, "failed", `FAILED: ${result.error}`);
+			finish(job, "completed", result.output || "(no output)");
+		})().catch((err) => finish(job, "failed", `FAILED: ${String(err)}`));
+
+		return {
+			content: [
+				{
+					type: "text",
+					text: `Started background agent ${job.id} (${params.description})${source ? `, a resume of ${source.id} with its full context` : ""}. It will report back as a follow-up message; end your turn now unless you have other independent work.`,
+				},
+			],
+			details: { id: job.id },
+		};
+	};
+
 	pi.registerTool({
 		name: "Agent",
 		label: "Agent",
@@ -259,88 +363,13 @@ export default function (pi: ExtensionAPI) {
 			cwd: Type.Optional(Type.String({ description: "Working directory for the agent (default: current)" })),
 			resume: Type.Optional(
 				Type.String({
-					description: "Job id of a finished background agent to continue with its full context. `prompt` is then the next message to it. Needs run_in_background.",
+					description: "Job id of a finished background agent, or of a popped one whose pane is closed, to continue with its full context. `prompt` is then the next message to it. Needs run_in_background.",
 				}),
 			),
 		}),
 
 		async execute(_id, params, signal, onUpdate, ctx) {
-			const fail = (text: string) => ({ content: [{ type: "text" as const, text }], details: {}, isError: true });
-			let source: ResumeSource | undefined;
-			if (params.resume) {
-				if (!params.run_in_background) return fail("resume needs run_in_background: true");
-				source = sourceOf(params.resume);
-				const why = whyNotResume(params.resume, source, sessionUsers(), fs.existsSync);
-				if (why) return fail(`Cannot resume: ${why}`);
-			}
-			// A resume keeps the agent type and the working directory of the source job.
-			const agentType = source ? source.agentType : params.subagent_type;
-			const typeName = agentType ?? "general-purpose";
-			const agents = discoverAgents(ctx.cwd, "user").agents;
-			const def = agentType ? agents.find((a) => a.name === agentType) : undefined;
-			if (agentType && !def) return fail(`Unknown subagent_type "${agentType}". Available: ${agents.map((a) => a.name).join(", ") || "none"}`);
-			const spec = resolveSpec(def, dispatchDefaults(ctx));
-			const runOptions = {
-				cwd: source ? (source.cwd ?? ctx.cwd) : (params.cwd ?? ctx.cwd),
-				task: params.prompt,
-				systemPrompt: def?.systemPrompt,
-				model: spec.model,
-				thinking: spec.thinking,
-				tools: def?.tools,
-				timeoutMs: AGENT_TIMEOUT_MS,
-			};
-
-			if (!params.run_in_background) {
-				const result = await traced(typeName, params.description, "", runOptions.cwd, (onTool) =>
-					runAgentProcess({
-						...runOptions,
-						onTool,
-						signal,
-						onActivity: (a) => onUpdate?.({ content: [{ type: "text", text: `(${a}...)` }], details: {} }),
-					}),
-				);
-				const text = result.ok ? result.output || "(no output)" : `Agent failed: ${result.error}`;
-				return { content: [{ type: "text", text }], details: { usage: result.usage }, isError: !result.ok };
-			}
-
-			const job = newJob("agent", params.description);
-			if (source?.session) job.resumedFrom = { id: source.id, session: source.session };
-			const live = new LiveAgent(params.description, agentType);
-			live.resume = { cwd: runOptions.cwd, name: typeName, model: spec.model, tools: def?.tools, systemPrompt: def?.systemPrompt };
-			job.agents.push(live);
-			const session = job.resumedFrom ? { resumeSession: job.resumedFrom.session } : { sessionDir: path.join(job.dir, "session") };
-			job.done = (async () => {
-				const result = await semaphore.run(() =>
-					traced(typeName, params.description, "", runOptions.cwd, (onTool) =>
-						runAgentProcess({
-							...runOptions,
-							onTool,
-							live,
-							...session,
-							signal: job.abort.signal,
-							onActivity: (a) => {
-								job.activity = a;
-							},
-						}),
-					),
-				);
-				addUsage(job.usage, result.usage);
-				if (result.model) job.models.add(result.model);
-				if (result.poppedOut) return finish(job, "popped", result.output || "(no output yet)");
-				if (job.abort.signal.aborted && result.aborted) return finish(job, "cancelled", "(cancelled)");
-				if (!result.ok) return finish(job, "failed", `FAILED: ${result.error}`);
-				finish(job, "completed", result.output || "(no output)");
-			})().catch((err) => finish(job, "failed", `FAILED: ${String(err)}`));
-
-			return {
-				content: [
-					{
-						type: "text",
-						text: `Started background agent ${job.id} (${params.description})${source ? `, a resume of ${source.id} with its full context` : ""}. It will report back as a follow-up message; end your turn now unless you have other independent work.`,
-					},
-				],
-				details: { id: job.id },
-			};
+			return startAgent(params, signal, onUpdate, ctx);
 		},
 	});
 
@@ -618,10 +647,20 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("bg", {
-		description: "Jump into background agents: /bg (pick one), /bg <id> (open it), /bg list (print status), /bg pop <id> (continue it in a Rex pane)",
+		description: "Jump into background agents: /bg (pick one), /bg <id> (open it), /bg list (print status), /bg pop <id> (continue it in a Rex pane), /bg attach <id> [message] (hand a popped agent back to the background)",
 		handler: async (args, ctx) => {
 			const arg = (args ?? "").trim();
-			const [verb, id] = arg.split(/\s+/);
+			const [verb, id, ...note] = arg.split(/\s+/);
+			if (verb === "attach") {
+				if (!id) {
+					ctx.ui.notify(`Usage: /bg attach <id> [message]. Popped jobs: ${[...jobs.values()].filter((j) => j.status === "popped").map((j) => j.id).join(", ") || "none"}`, "warning");
+					return;
+				}
+				const prompt = note.length ? `${ATTACH_MESSAGE}\n\nThe owner adds: ${note.join(" ")}` : ATTACH_MESSAGE;
+				const result = await startAgent({ resume: id, run_in_background: true, description: jobs.get(id)?.label ?? `${id} (handed back)`, prompt, keepModel: true }, undefined, undefined, ctx);
+				ctx.ui.notify(result.content[0].text, result.isError ? "warning" : "info");
+				return;
+			}
 			if (verb === "pop") {
 				const job = id ? jobs.get(id) : undefined;
 				const why = job ? popOut(ctx, job) : `Usage: /bg pop <id>. Known: ${[...jobs.keys()].join(", ") || "none"}`;
