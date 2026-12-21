@@ -4,7 +4,9 @@
   "defaultProvider": "anthropic",
   "defaultModel": "claude-sonnet-5-5",
   "packages": [
-    "npm:pi-mcp-adapter"
+    "npm:pi-mcp-adapter",
+    "npm:pi-permission-classifier@0.6.1",
+    "npm:@gotgenes/pi-permission-system@42.2.1"
   ],
   "defaultThinkingLevel": "xhigh",
   "modelThinkingLevels": {
@@ -15,6 +17,8 @@
     "-builtin:mcp"
   ],
   "extensionChangelogVersions": {
-    "{\"source\":\"npm:pi-mcp-adapter\",\"scope\":\"user\"}": "7.0.1"
+    "{\"source\":\"npm:pi-mcp-adapter\",\"scope\":\"user\"}": "7.0.1",
+    "{\"source\":\"npm:pi-permission-classifier@0.6.1\",\"scope\":\"user\"}": "0.6.1",
+    "{\"source\":\"npm:@gotgenes/pi-permission-system@42.2.1\",\"scope\":\"user\"}": "42.2.1"
   }
 }

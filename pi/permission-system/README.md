@@ -47,6 +47,19 @@ script. `~/.claude/settings.json` has the same gates as `permissions.deny`.
 
 A rule matches the text of a command, not what the command does. Keep branch protection on the server.
 
+## Background workers
+
+A background worker (`pi -p`, started by `background-agents`) loads this policy too. It runs headless: it cannot answer a
+prompt, so every `ask` is a refusal. Without the `[WORKER]` rules in `config.jsonc` a worker cannot write a file,
+edit a file, keep a todo list, or run `node`, `pnpm` or `nu`. The `[WORKER]` rules allow exactly that, and the file
+tools, the dev commands and reads of `~/.claude`, `~/.pi/agent`, pi's docs and `~/src/flovilmart`. The `path` rules still deny
+secret files, the `external_directory` gate still stops writes and `rm` outside the repo, and network and
+infrastructure tools (`curl`, `docker`, `az`, `terraform`, `ssh`) still ask, which means refused for a worker.
+
+These allows are not the gates. The gates are the `[DENY]` block and `~/.claude/hooks/guard.nu`, which `claude-compat`
+runs in workers as well. Check a change with a real worker: `PI_BG_AGENTS_CHILD=1 pi --mode json -p --no-session "<prompt>"`
+in a scratch folder.
+
 ## Test
 
 `test/policy.test.mjs` is a table of bash commands and the decision that the policy gives. It matches the rules the way

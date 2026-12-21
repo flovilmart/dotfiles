@@ -15,6 +15,9 @@
 //                The permission system uses "last match wins", so a carve-out must come after the allow.
 //   [NOT-ALLOWED] a Claude Code rule that is not converted to "allow". The reason is in the comment.
 //   [ADDED]      a rule that is not in the Claude Code list. Needed to make the file a full policy.
+//   [WORKER]     what a background worker needs. A worker runs headless: it cannot answer a prompt, so every "ask"
+//                is a refusal. These rules keep workers able to write code and run their tests. They are NOT the
+//                gates: the human gates are the [DENY] block and ~/.claude/hooks/guard.nu, which run in workers too.
 //   [DENY]       a human gate. The block at the END of "bash" denies what only the owner may do: mark a PR ready,
 //                approve it, merge it (only --auto and --disable-auto are allowed), force-push. It is last because
 //                the last match wins. The merge rules are the one place with two narrow allows inside the block.
@@ -42,6 +45,10 @@
   "permissionReviewLog": true,
   "debugLog": false,
   "yoloMode": false,
+
+  // [WORKER] Reads outside the working directory that need no prompt: skills, agents and hooks, pi's own docs, the repos.
+  // The "path" rules below still deny secret files first.
+  "piInfrastructureReadPaths": ["~/.claude", "~/.pi/agent", "~/.volta/tools/image/packages/@earendil-works", "~/src/flovilmart"],
   "promptNotifications": [],
 
   // The one line that turns the judge on. The judge decides only the asks that reach "ask".
@@ -81,8 +88,11 @@
     "grep": "allow",
     "find": "allow",
     "ls": "allow",
-    "edit": "ask",
-    "write": "ask",
+    // [WORKER] Edits are gated by "path" (secrets denied) and "external_directory" (outside the repo asks).
+    "edit": "allow",
+    "write": "allow",
+    "TodoWrite": "allow",
+    "LSP": "allow",
 
     "bash": {
       "*": "ask",
@@ -139,11 +149,9 @@
       "claude --version *": "allow",         // Bash(claude --version:*)
       "claude --resume *": "allow",          // Bash(claude --resume:*)
 
-      // ---- [NOT-ALLOWED] broad code execution: the judge reviews these instead -------------------
-      // "nu *":   "allow",   // Bash(nu:*)    a shell interpreter: it runs any code
-      // "pnpm *": "allow",   // Bash(pnpm:*)  includes "pnpm exec", "pnpm dlx", "pnpm add" (install scripts)
-      // "uv *":   "allow",   // Bash(uv:*)    includes "uv run" and "uv tool run": they run any code
-      // Claude Code auto mode drops these three rules for the same reason. Narrow replacements follow.
+      // ---- [NOT-ALLOWED -> WORKER] broad code execution -------------------------------------------
+      // "nu", "pnpm" and "uv" were left to the judge here. A background worker cannot answer a judge or a prompt, so
+      // they are allowed in the [WORKER] block below. The human gates do not depend on them: see [DENY] and guard.nu.
 
       // ---- [ADDED] narrow replacements for the daily commands (from your "autoMode.allow" list) ---
       "pnpm test *": "allow",
@@ -198,6 +206,43 @@
       "zsh": { "action": "deny", "reason": "Pipe to shell is not allowed. Download the file, read it, then run it." },
       "sh -s *": { "action": "deny", "reason": "Pipe to shell is not allowed. Download the file, read it, then run it." },
       "bash -s *": { "action": "deny", "reason": "Pipe to shell is not allowed. Download the file, read it, then run it." },
+
+      // ---- [WORKER] commands a background worker runs: tests, builds, search, file work in its worktree ------
+      // "rm", "mv" and "cp" are bounded by the "external_directory" gate: outside the repo they still ask.
+      // Network and infrastructure tools (curl, docker, az, terraform, kubectl, ssh) are NOT here: they ask.
+      "node *": "allow",
+      "nu *": "allow",
+      "pnpm *": "allow",
+      "npx *": "allow",
+      "uv *": "allow",
+      "python3 *": "allow",
+      "rg *": "allow",
+      "find *": "allow",
+      "sed *": "allow",
+      "awk *": "allow",
+      "jq *": "allow",
+      "sort *": "allow",
+      "uniq *": "allow",
+      "tr *": "allow",
+      "cut *": "allow",
+      "basename *": "allow",
+      "dirname *": "allow",
+      "realpath *": "allow",
+      "echo *": "allow",
+      "printf *": "allow",
+      "mkdir *": "allow",
+      "touch *": "allow",
+      "cp *": "allow",
+      "mv *": "allow",
+      "rm *": "allow",
+      "chmod *": "allow",
+      "git show *": "allow",
+      "git rev-parse *": "allow",
+      "git ls-files *": "allow",
+      "git blame *": "allow",
+      "git stash *": "allow",
+      "git restore *": "allow",
+      "git checkout *": "allow",
 
       // ---- [DENY] human gates: this block must stay LAST (the last matching rule wins) -------------
       // "gh *" and "git *" with a "*" before the subcommand also match a global flag first: "gh -R a/b pr ready".

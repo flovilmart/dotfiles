@@ -123,10 +123,11 @@ const table = {
 		"gh api repos/a/b -f k=v",
 		"gh api -X POST repos/a/b",
 		"gh api repos/a/b --input f.json",
-		// broad code execution is left to the judge
-		'nu -c "x"',
-		"pnpm build",
-		"pnpm exec x",
+		// network and infrastructure tools are not in the worker set: they ask (a headless worker is refused)
+		"curl https://example.com",
+		"docker ps",
+		"ssh host ls",
+		"az group list",
 		// nothing names it: a review comment is not approved by default, only an approval is denied
 		"gh pr review 12 --comment -b hi",
 		"terraform apply",
@@ -148,6 +149,20 @@ const table = {
 		"gh api repos/a/b/pulls/1/comments",
 		"gh api repos/a/b/pulls/1/comments --paginate",
 		"pnpm test x",
+		// [WORKER] what a background worker runs. The policy allows it; the gates are the DENY block and guard.nu,
+		// so even `nu -c 'gh pr ready 1'` is allowed HERE and blocked by the guard hook.
+		"node --version",
+		"pnpm build",
+		"pnpm exec oxfmt --check x.ts",
+		'nu -c "echo hi"',
+		"nu nu/run-tests.nu",
+		"npx oxfmt x.ts",
+		"rg foo src",
+		"sed -n 1,5p x.ts",
+		"mkdir -p out",
+		"rm out/x.txt",
+		"git show HEAD",
+		"git rev-parse --show-toplevel",
 		// the only way an agent changes the ready state of a PR, in every spelling of the path
 		"nu ~/.claude/skills/stack-pr/scripts/to-draft.nu 12",
 		"nu /Users/me/.claude/skills/stack-pr/scripts/to-draft.nu 12 --repo acme/app",
