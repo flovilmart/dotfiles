@@ -8,8 +8,8 @@
  * - lsp.ts           LSP (typescript, python)
  * - plugins.ts       enabled Claude plugins: skills, commands, MCP servers
  *
- * Background-agent children (PI_BG_AGENTS_CHILD=1) get the tools only: no hooks,
- * no output style, no plugin resources.
+ * Background-agent children (PI_BG_AGENTS_CHILD=1) get the tools and user-level
+ * PreToolUse hooks only: no other hooks, no project hooks, no output style or plugins.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerHooks } from "./hooks.ts";
@@ -23,7 +23,10 @@ export default function (pi: ExtensionAPI) {
 	registerTodo(pi);
 	registerWeb(pi);
 	registerLsp(pi);
-	if (process.env.PI_BG_AGENTS_CHILD === "1") return;
+	if (process.env.PI_BG_AGENTS_CHILD === "1") {
+		registerHooks(pi, { child: true });
+		return;
+	}
 	registerHooks(pi);
 	registerOutputStyle(pi);
 	registerPlugins(pi);
