@@ -87,6 +87,10 @@ const table = {
 		"gh pr merge 12 --admin",
 		"gh pr merge --admin 12",
 		"gh pr merge 12 --squash --admin",
+		"gh pr merge 12 --auto --squash --admin",
+		"gh pr merge 12",
+		"gh pr merge 12 --squash",
+		"gh pr merge --squash 12 --body done",
 		"gh -R acme/app pr merge 12 --admin",
 		// a plain force push, in every spelling
 		"git push --force",
@@ -139,7 +143,8 @@ const table = {
 		"gh pr edit 12 --title x",
 		"gh pr comment 12 --body x",
 		"gh pr merge 12 --auto --squash",
-		"gh pr merge 12 --squash",
+		"gh -R acme/app pr merge 12 --auto --squash",
+		"gh pr merge 12 --disable-auto",
 		"gh api repos/a/b/pulls/1/comments",
 		"gh api repos/a/b/pulls/1/comments --paginate",
 		"pnpm test x",
@@ -162,19 +167,23 @@ for (const [expected, commands] of Object.entries(table)) {
 test("a denied gate tells the agent what to do instead", () => {
 	assert.match(decide("gh pr ready 12").reason, /to-draft\.nu/);
 	assert.match(decide("gh pr merge 12 --admin").reason, /--auto/);
+	assert.match(decide("gh pr merge 12").reason, /--auto/);
 	assert.match(decide("git push --force origin x").reason, /--force-with-lease/);
 });
 
 test("the human gates are the last rules of the bash surface", () => {
-	// the last match wins: an allow or ask written after a deny would reopen the gate
+	// the last match wins: an allow or ask written after a deny would reopen the gate.
+	// The only allows inside the block are the two narrow merge rules, and --admin is denied after them.
 	const firstGate = compiled.findIndex((r) => r.pattern === "gh *pr ready*");
 	assert.ok(firstGate > 0, "the gate block is missing");
 	const after = compiled.slice(firstGate);
 	assert.deepEqual(
 		after.filter((r) => r.action !== "deny").map((r) => r.pattern),
-		[],
-		"a rule after the gate block is not a deny",
+		["gh *pr merge *--auto*", "gh *pr merge *--disable-auto*"],
+		"a rule after the gate block is not a deny, apart from the two merge allows",
 	);
+	const idx = (pattern) => compiled.findIndex((r) => r.pattern === pattern);
+	assert.ok(idx("gh *pr merge *--admin*") > idx("gh *pr merge *--auto*"), "--admin must be denied after the --auto allow");
 });
 
 test("the default for a bash command that no rule names is ask", () => {

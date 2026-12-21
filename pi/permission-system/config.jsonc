@@ -16,7 +16,8 @@
 //   [NOT-ALLOWED] a Claude Code rule that is not converted to "allow". The reason is in the comment.
 //   [ADDED]      a rule that is not in the Claude Code list. Needed to make the file a full policy.
 //   [DENY]       a human gate. The block at the END of "bash" denies what only the owner may do: mark a PR ready,
-//                approve it, merge it past branch protection, force-push. It is last because the last match wins.
+//                approve it, merge it (only --auto and --disable-auto are allowed), force-push. It is last because
+//                the last match wins. The merge rules are the one place with two narrow allows inside the block.
 //                ~/.claude/settings.json has the same gates as "permissions.deny", and `nu/tests/gates.nu` there
 //                and `test/policy.test.mjs` here test them.
 //
@@ -125,7 +126,7 @@
       "gh pr comment *": "allow",            // Bash(gh pr comment:*)
       "gh pr edit *": "allow",               // Bash(gh pr edit:*)
       // "gh pr ready *": not converted. Marking a PR ready is the owner's sign-off. See [DENY] at the end.
-      "gh pr merge *": "allow",              // Bash(gh pr merge:*)   auto-merge needs it. "--admin" is denied at the end
+      // "gh pr merge *": not converted. Only --auto and --disable-auto are allowed. See [DENY] at the end.
       "gh run view *": "allow",              // Bash(gh run view:*)
       "gh run list *": "allow",              // Bash(gh run list:*)
       "gh extension list *": "allow",        // Bash(gh extension list:*)
@@ -201,6 +202,10 @@
       // ---- [DENY] human gates: this block must stay LAST (the last matching rule wins) -------------
       // "gh *" and "git *" with a "*" before the subcommand also match a global flag first: "gh -R a/b pr ready".
       "gh *pr ready*": { "action": "deny", "reason": "Agents never mark a PR ready: the owner does, as the sign-off. To move a PR back to draft, run: nu ~/.claude/skills/stack-pr/scripts/to-draft.nu <n>" },
+      // Merge: deny, then allow only auto-merge, then deny --admin again (it must be the last of the four).
+      "gh *pr merge*": { "action": "deny", "reason": "Agents only enable auto-merge: gh pr merge <n> --auto --squash. Branch protection decides when it merges." },
+      "gh *pr merge *--auto*": "allow",
+      "gh *pr merge *--disable-auto*": "allow",
       "gh *pr merge *--admin*": { "action": "deny", "reason": "Never merge with --admin: branch protection must decide. Use: gh pr merge <n> --auto --squash" },
       "gh *pr review *--approve*": { "action": "deny", "reason": "Agents never approve a PR." },
       "gh *pr review -a *": { "action": "deny", "reason": "Agents never approve a PR." },
