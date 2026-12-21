@@ -38,6 +38,24 @@ gcloud auth application-default login
 The login expires. When the footer shows `call-failed` or `breaker open`, run the `gcloud` command again. While the judge
 fails, each ask opens the normal dialog. No command is allowed without the judge or you.
 
+## Human gates
+
+The block `[DENY]` at the end of `bash` in `config.jsonc` denies what only the owner may do: mark a PR ready, approve
+it, merge it with `--admin`, and force-push. The last matching rule wins, so the block must stay last. An agent that
+must move a PR back to draft runs `nu ~/.claude/skills/stack-pr/scripts/to-draft.nu <n>`. The policy allows that
+script. `~/.claude/settings.json` has the same gates as `permissions.deny`.
+
+A rule matches the text of a command, not what the command does. Keep branch protection on the server.
+
+## Test
+
+`test/policy.test.mjs` is a table of bash commands and the decision that the policy gives. It matches the rules the way
+the package does (last match wins, default `ask`) and it does not need the package.
+
+```nu
+node --test pi/permission-system/test/policy.test.mjs
+```
+
 ## Check
 
 Start Pi. The footer must read `perm-judge: llm:google-vertex/gemini-3.1-flash-lite`, with no `(unresolved)`.

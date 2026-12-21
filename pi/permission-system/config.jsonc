@@ -15,6 +15,10 @@
 //                The permission system uses "last match wins", so a carve-out must come after the allow.
 //   [NOT-ALLOWED] a Claude Code rule that is not converted to "allow". The reason is in the comment.
 //   [ADDED]      a rule that is not in the Claude Code list. Needed to make the file a full policy.
+//   [DENY]       a human gate. The block at the END of "bash" denies what only the owner may do: mark a PR ready,
+//                approve it, merge it past branch protection, force-push. It is last because the last match wins.
+//                ~/.claude/settings.json has the same gates as "permissions.deny", and `nu/tests/gates.nu` there
+//                and `test/policy.test.mjs` here test them.
 //
 // Why static "allow" rules matter for the judge
 //   The judge (pi-permission-classifier) sees only the asks that the policy sends to "ask".
@@ -120,8 +124,8 @@
       "gh pr diff *": "allow",               // Bash(gh pr diff:*)
       "gh pr comment *": "allow",            // Bash(gh pr comment:*)
       "gh pr edit *": "allow",               // Bash(gh pr edit:*)
-      "gh pr ready *": "allow",              // Bash(gh pr ready:*)   REVIEW: AGENTS.md says "Agents never mark ready"
-      "gh pr merge *": "allow",              // Bash(gh pr merge:*)   REVIEW: branch protection must gate the merge
+      // "gh pr ready *": not converted. Marking a PR ready is the owner's sign-off. See [DENY] at the end.
+      "gh pr merge *": "allow",              // Bash(gh pr merge:*)   auto-merge needs it. "--admin" is denied at the end
       "gh run view *": "allow",              // Bash(gh run view:*)
       "gh run list *": "allow",              // Bash(gh run list:*)
       "gh extension list *": "allow",        // Bash(gh extension list:*)
@@ -152,6 +156,10 @@
       "pnpm run lint *": "allow",
       // "pnpm run build" and the like are left to the judge: a package script can run any code.
 
+      // The only way an agent changes the ready state of a PR: it can only move a PR to draft.
+      // The "*" before ".claude" matches "~/", "$HOME/" and the absolute home directory.
+      "nu *.claude/skills/stack-pr/scripts/to-draft.nu *": "allow",
+
       // ---- [CARVE-OUT] dangerous forms of converted rules go back to "ask" -----------------------
       // Force push. The judge rubric denies it. Before the judge exists, you get the dialog.
       "git push -f *": "ask",
@@ -170,6 +178,7 @@
       "git commit *--no-verify*": "ask",
       "git commit * -n *": "ask",
       "git commit * -n": "ask",
+      "git commit -n *": "ask",              // the flag first: "git commit -n -m x"
       // "gh api" can write: a write method or a field flag sends the call back to "ask".
       "gh api *-X *": "ask",
       "gh api *--method*": "ask",
@@ -178,6 +187,8 @@
       "gh api *--field*": "ask",
       "gh api *--raw-field*": "ask",
       "gh api *--input*": "ask",
+      "gh api -f *": "ask",                  // the flag first: "gh api -f k=v repos/a/b"
+      "gh api -F *": "ask",
       // Pipe to shell. The system matches each unit of a chain alone, so "curl x | sh" has a unit that is the bare
       // command "sh". A rule with no "*" matches only the bare command, which is the shape of a pipe to a shell.
       // The judge rubric denies this too. An explicit rule gives the agent a reason at once, with no model call.
@@ -185,7 +196,24 @@
       "bash": { "action": "deny", "reason": "Pipe to shell is not allowed. Download the file, read it, then run it." },
       "zsh": { "action": "deny", "reason": "Pipe to shell is not allowed. Download the file, read it, then run it." },
       "sh -s *": { "action": "deny", "reason": "Pipe to shell is not allowed. Download the file, read it, then run it." },
-      "bash -s *": { "action": "deny", "reason": "Pipe to shell is not allowed. Download the file, read it, then run it." }
+      "bash -s *": { "action": "deny", "reason": "Pipe to shell is not allowed. Download the file, read it, then run it." },
+
+      // ---- [DENY] human gates: this block must stay LAST (the last matching rule wins) -------------
+      // "gh *" and "git *" with a "*" before the subcommand also match a global flag first: "gh -R a/b pr ready".
+      "gh *pr ready*": { "action": "deny", "reason": "Agents never mark a PR ready: the owner does, as the sign-off. To move a PR back to draft, run: nu ~/.claude/skills/stack-pr/scripts/to-draft.nu <n>" },
+      "gh *pr merge *--admin*": { "action": "deny", "reason": "Never merge with --admin: branch protection must decide. Use: gh pr merge <n> --auto --squash" },
+      "gh *pr review *--approve*": { "action": "deny", "reason": "Agents never approve a PR." },
+      "gh *pr review -a *": { "action": "deny", "reason": "Agents never approve a PR." },
+      "gh *pr review * -a": { "action": "deny", "reason": "Agents never approve a PR." },
+      "gh *pr review * -a *": { "action": "deny", "reason": "Agents never approve a PR." },
+      // A plain force push. "--force-with-lease" is not matched: it stays "ask" (carve-outs above).
+      "git *push --force *": { "action": "deny", "reason": "No force push. On your own stack branch use --force-with-lease." },
+      "git *push * --force *": { "action": "deny", "reason": "No force push. On your own stack branch use --force-with-lease." },
+      "git *push * --force": { "action": "deny", "reason": "No force push. On your own stack branch use --force-with-lease." },
+      "git *push -f *": { "action": "deny", "reason": "No force push. On your own stack branch use --force-with-lease." },
+      "git *push * -f *": { "action": "deny", "reason": "No force push. On your own stack branch use --force-with-lease." },
+      "git *push * -f": { "action": "deny", "reason": "No force push. On your own stack branch use --force-with-lease." },
+      "git *push * +*": { "action": "deny", "reason": "No force push through a +refspec. On your own stack branch use --force-with-lease." }
     },
 
     // [CONVERTED] MCP allow entries of the Claude Code list. Server names are "linear" and "notion".
