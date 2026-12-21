@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { LiveAgent } from '../live-agent.ts'
 import { runAgentProcess } from '../run-agent.ts'
 import { appendTiming } from '../timing-log.ts'
-import { liveSummary, plainStyle, summarizeArgs, transcriptLines } from '../transcript.ts'
+import { liveSummary, plainStyle } from '../transcript.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 process.env.PI_BG_PI_BIN = path.join(here, 'fake-pi.mjs')
@@ -32,21 +32,17 @@ test('events build a transcript: task, tool call and result, answer', () => {
   live.ingest({ type: 'message_end', message: { role: 'user', content: 'Task: do it' } })
   live.ingest({ type: 'message_end', message: { role: 'assistant', model: 'm', usage: { output: 5, cost: { total: 0.5 } }, content: [{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }] } })
   live.ingest({ type: 'tool_execution_start', toolCallId: 'c1', toolName: 'bash', args: { command: 'ls' } })
-  assert.equal(live.entries.find((e) => e.kind === 'tool').status, 'running')
+  assert.equal(live.transcript.find((i) => i.kind === 'tool').tool.started, true)
+  assert.equal(live.transcript.find((i) => i.kind === 'tool').tool.isPartial, true)
   live.ingest({ type: 'tool_execution_end', toolCallId: 'c1', toolName: 'bash', result: { content: [{ type: 'text', text: 'a\nb' }] }, isError: false })
   live.ingest({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'All done.' }] } })
 
-  assert.deepEqual(live.entries.map((e) => e.kind), ['task', 'tool', 'assistant'])
-  const tool = live.entries[1]
-  assert.equal(tool.status, 'ok')
-  assert.equal(tool.output, 'a\nb')
+  assert.deepEqual(live.transcript.map((i) => i.kind), ['user', 'assistant', 'tool', 'assistant'])
+  assert.equal(live.transcript[2].tool.isPartial, false)
+  assert.equal(live.transcript[2].tool.result.isError, false)
+  assert.equal(live.transcript[2].tool.result.content[0].text, 'a\nb')
   assert.deepEqual(live.usage, { turns: 2, output: 5, cost: 0.5 })
   assert.equal(live.model, 'm')
-  const text = transcriptLines(live, plainStyle).join('\n')
-  assert.match(text, /▍ task/)
-  assert.match(text, /⏺ bash ls/)
-  assert.match(text, /⎿ a/)
-  assert.match(text, /All done\./)
 })
 
 test('streaming text shows before the message ends and clears after', () => {
@@ -54,18 +50,22 @@ test('streaming text shows before the message ends and clears after', () => {
   live.ingest({ type: 'message_start', message: { role: 'assistant' } })
   live.ingest({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Hel' } })
   live.ingest({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'lo' } })
-  assert.match(transcriptLines(live, plainStyle).join('\n'), /Hello/)
+  assert.equal(live.transcript.length, 1)
+  assert.equal(live.transcript[0].streaming, true)
+  assert.equal(live.transcript[0].message.content[0].text, 'Hello')
   live.ingest({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Hello' }] } })
-  assert.equal(live.streaming.text, '')
-  assert.equal(transcriptLines(live, plainStyle).filter((l) => l.includes('Hello')).length, 1)
+  assert.equal(live.transcript.length, 1)
+  assert.equal(live.transcript[0].streaming, false)
+  assert.equal(live.transcript[0].message.content[0].text, 'Hello')
 })
 
 test('a failed tool shows its error output', () => {
   const live = new LiveAgent('x')
   live.ingest({ type: 'tool_execution_start', toolCallId: 'c', toolName: 'read', args: { path: '/nope' } })
   live.ingest({ type: 'tool_execution_end', toolCallId: 'c', toolName: 'read', result: { content: [{ type: 'text', text: 'ENOENT' }] }, isError: true })
-  assert.equal(live.entries[0].status, 'error')
-  assert.match(transcriptLines(live, plainStyle).join('\n'), /read \/nope\n  ⎿ ENOENT/)
+  assert.equal(live.transcript[0].kind, 'tool')
+  assert.equal(live.transcript[0].tool.result.isError, true)
+  assert.equal(live.transcript[0].tool.result.content[0].text, 'ENOENT')
 })
 
 test('steer needs a running agent, writes one JSON line, and keeps a record', () => {
@@ -85,11 +85,11 @@ test('steer needs a running agent, writes one JSON line, and keeps a record', ()
   assert.equal(sent.length, 1)
 })
 
-test('a delivered steering message shows as "you", after the task', () => {
+test('a delivered steering message shows as a user message after the task', () => {
   const live = new LiveAgent('x')
   live.ingest({ type: 'message_end', message: { role: 'user', content: 'Task: a' } })
   live.ingest({ type: 'message_end', message: { role: 'user', content: 'go left' } })
-  assert.deepEqual(live.entries.map((e) => e.kind), ['task', 'steer'])
+  assert.deepEqual(live.transcript, [{ kind: 'user', text: 'Task: a' }, { kind: 'user', text: 'go left' }])
 })
 
 test('close ends running tools and drops the queue; listeners fire and can leave', () => {
@@ -99,7 +99,8 @@ test('close ends running tools and drops the queue; listeners fire and can leave
   live.attach(() => {})
   live.ingest({ type: 'tool_execution_start', toolCallId: 'c', toolName: 'bash', args: {} })
   live.close('cancelled')
-  assert.equal(live.entries[0].status, 'error')
+  assert.equal(live.transcript[0].tool.isPartial, false)
+  assert.equal(live.transcript[0].tool.result.isError, true)
   assert.equal(live.finished, true)
   const seen = n
   off()
@@ -107,18 +108,11 @@ test('close ends running tools and drops the queue; listeners fire and can leave
   assert.equal(n, seen)
 })
 
-test('the entry list is capped', () => {
+test('the transcript is capped', () => {
   const live = new LiveAgent('x')
   for (let i = 0; i < 700; i++) live.ingest({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: `m${i}` }] } })
-  assert.equal(live.entries.length, 600)
-  assert.equal(live.entries.at(-1).text, 'm699')
-})
-
-test('argument summaries pick the useful field', () => {
-  assert.equal(summarizeArgs({ command: 'ls\n  -la' }), 'ls -la')
-  assert.equal(summarizeArgs({ path: '/a/b', content: 'x'.repeat(500) }), '/a/b')
-  assert.equal(summarizeArgs({ n: 1 }), '{"n":1}')
-  assert.equal(summarizeArgs({}), '')
+  assert.equal(live.transcript.length, 600)
+  assert.equal(live.transcript.at(-1).message.content[0].text, 'm699')
 })
 
 test('the summary line names the state', () => {
@@ -140,18 +134,18 @@ test('RPC runner: runs the task, finishes on settle, and the child exits', async
   assert.equal(r.model, 'fake-model')
   assert.deepEqual({ turns: r.usage.turns, output: r.usage.output }, { turns: 2, output: 14 })
   assert.equal(live.status, 'done')
-  assert.deepEqual(live.entries.map((e) => e.kind), ['task', 'tool', 'assistant'])
-  assert.equal(live.entries[0].text, 'Task: plain task')
+  assert.deepEqual(live.transcript.map((i) => i.kind), ['user', 'assistant', 'tool', 'assistant'])
+  assert.equal(live.transcript[0].text, 'Task: plain task')
 })
 
 test('RPC runner: a steering message reaches the child while it runs', async () => {
   const { live, done } = run('steer me')
-  await until(() => live.active && live.entries.some((e) => e.kind === 'tool'))
+  await until(() => live.active && live.transcript.some((i) => i.kind === 'tool'))
   assert.equal(live.steer('also say hello').ok, true)
   const r = await done
   assert.equal(r.ok, true)
   assert.equal(r.output, 'final, steered with: also say hello')
-  assert.deepEqual(live.entries.map((e) => e.kind), ['task', 'tool', 'steer', 'assistant'])
+  assert.deepEqual(live.transcript.map((i) => i.kind), ['user', 'assistant', 'tool', 'user', 'assistant'])
   assert.deepEqual(live.interventions, ['also say hello'])
   assert.equal(live.steer('late').ok, false)
 })
@@ -232,7 +226,7 @@ test('RPC runner: resumeSession continues the saved session and sends the prompt
   assert.equal(r.ok, true)
   assert.equal(r.output, 'final, after 1 earlier lines') // the child loaded the first run's history
   assert.equal(live.sessionFile, file)
-  assert.equal(live.entries[0].text, 'fix the finding')
+  assert.equal(live.transcript[0].text, 'fix the finding')
   const second = JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n')[1])
   assert.deepEqual(second.args.slice(0, 4), ['--mode', 'rpc', '--session', file])
   assert.equal(second.args.includes('--no-session'), false)

@@ -2,8 +2,8 @@
  * LiveAgent — the observable state of one headless pi child that runs in RPC mode.
  *
  * `run-agent.ts` feeds it every JSON event from the child's stdout (`ingest`) and gives it a
- * writer for the child's stdin (`attach`). The UI reads `entries` / `streaming` / `queue` to draw a
- * transcript and calls `steer()` to send the child a message while it runs.
+ * writer for the child's stdin (`attach`). The viewer reads `transcript` / `queue` to draw pi's
+ * chat components and calls `steer()` to send the child a message while it runs.
  *
  * No pi imports: the model is plain data, so it is unit-tested offline (`test/live-agent.test.mjs`).
  */
@@ -19,27 +19,36 @@ export interface ResumeSpec {
 	systemPrompt?: string;
 }
 
-export type Entry =
-	| { kind: "task"; text: string }
-	| { kind: "steer"; text: string }
-	| { kind: "assistant"; text: string }
-	| { kind: "thinking"; text: string }
-	| { kind: "tool"; id: string; name: string; args: Record<string, unknown>; status: "running" | "ok" | "error"; output: string }
-	| { kind: "note"; text: string };
-
-export interface Streaming {
-	text: string;
-	thinking: string;
-	tool?: string;
+export interface RawToolResult {
+	content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+	details?: any;
+	isError: boolean;
+	durationMs?: number;
 }
+
+export interface LiveTool {
+	id: string;
+	name: string;
+	args: Record<string, unknown>;
+	started: boolean;
+	argsComplete: boolean;
+	isPartial: boolean;
+	result?: RawToolResult;
+	version: number;
+}
+
+export type TranscriptItem =
+	| { kind: "user"; text: string }
+	| { kind: "assistant"; message: Record<string, any>; streaming: boolean; version: number }
+	| { kind: "tool"; tool: LiveTool }
+	| { kind: "note"; text: string };
 
 export interface SteerResult {
 	ok: boolean;
 	reason?: string;
 }
 
-const MAX_ENTRIES = 600;
-const MAX_OUTPUT_CHARS = 4000;
+const MAX_ITEMS = 600;
 
 type Json = Record<string, any>;
 
@@ -53,11 +62,9 @@ export function textOf(content: unknown): string {
 		.join("\n");
 }
 
-const clip = (s: string) => (s.length > MAX_OUTPUT_CHARS ? `…${s.slice(-MAX_OUTPUT_CHARS)}` : s);
-
 export class LiveAgent {
-	readonly entries: Entry[] = [];
-	streaming: Streaming = { text: "", thinking: "" };
+	/** Lossless pi messages and tool states for rendering with pi's own chat components. */
+	readonly transcript: TranscriptItem[] = [];
 	/** Steering and follow-up messages that the child has accepted but not yet delivered. */
 	queue: string[] = [];
 	status: LiveStatus = "starting";
@@ -78,7 +85,10 @@ export class LiveAgent {
 	private writer?: (line: string) => void;
 	private popOut?: () => void;
 	private readonly listeners = new Set<() => void>();
-	private sawUser = false;
+	private readonly tools = new Map<string, LiveTool>();
+	private activeAssistant?: Extract<TranscriptItem, { kind: "assistant" }>;
+	private streamText = "";
+	private streamThinking = "";
 
 	readonly label: string;
 	readonly agentType?: string;
@@ -112,9 +122,58 @@ export class LiveAgent {
 		}
 	}
 
-	private push(entry: Entry): void {
-		this.entries.push(entry);
-		if (this.entries.length > MAX_ENTRIES) this.entries.splice(0, this.entries.length - MAX_ENTRIES);
+	private push(item: TranscriptItem): void {
+		this.transcript.push(item);
+		if (this.transcript.length > MAX_ITEMS) {
+			for (const dropped of this.transcript.splice(0, this.transcript.length - MAX_ITEMS)) {
+				if (dropped.kind === "tool") this.tools.delete(dropped.tool.id);
+				if (dropped === this.activeAssistant) this.activeAssistant = undefined;
+			}
+		}
+	}
+
+	private finalizeStreaming(): void {
+		this.streamText = "";
+		this.streamThinking = "";
+		const active = this.activeAssistant;
+		if (!active) return;
+		this.activeAssistant = undefined;
+		if (!Array.isArray(active.message.content) || active.message.content.length === 0) {
+			const idx = this.transcript.indexOf(active);
+			if (idx >= 0) this.transcript.splice(idx, 1);
+		} else {
+			active.streaming = false;
+			active.version++;
+		}
+	}
+
+	private upsertTool(id: string, name?: string, args?: unknown): LiveTool {
+		const existing = this.tools.get(id);
+		if (existing) {
+			if (name) existing.name = name;
+			if (args && typeof args === "object") existing.args = args as Record<string, unknown>;
+			existing.version++;
+			return existing;
+		}
+		const tool: LiveTool = {
+			id,
+			name: name ?? "tool",
+			args: args && typeof args === "object" ? (args as Record<string, unknown>) : {},
+			started: false,
+			argsComplete: false,
+			isPartial: true,
+			version: 0,
+		};
+		this.tools.set(id, tool);
+		this.push({ kind: "tool", tool });
+		return tool;
+	}
+
+	private syntheticAssistant(): Json {
+		const content: Json[] = [];
+		if (this.streamThinking) content.push({ type: "thinking", thinking: this.streamThinking });
+		if (this.streamText) content.push({ type: "text", text: this.streamText });
+		return { role: "assistant", content };
 	}
 
 	/** Called by the runner once the child process runs. `write` sends one JSON line to its stdin. */
@@ -132,14 +191,19 @@ export class LiveAgent {
 		this.popOut = undefined;
 		this.status = status;
 		this.endedAt = Date.now();
-		this.streaming = { text: "", thinking: "" };
+		this.finalizeStreaming();
 		this.queue = [];
-		for (const e of this.entries) if (e.kind === "tool" && e.status === "running") e.status = status === "done" ? "ok" : "error";
+		for (const tool of this.tools.values()) {
+			if (!tool.result || tool.isPartial) {
+				tool.isPartial = false;
+				if (!tool.result && status !== "done") tool.result = { content: [{ type: "text", text: status }], isError: true };
+				tool.version++;
+			}
+		}
 		this.changed();
 	}
 
-	// Stop the running child so its session can continue in a pane: the runner aborts it, waits until
-	// it exits, and the run ends as `popped`. False when it does not run (nothing to stop).
+	// Stop the running child so its session can continue in a pane; false when not running.
 	requestPopOut(): boolean {
 		if (this.status !== "running" || !this.popOut) return false;
 		this.popOut();
@@ -157,7 +221,6 @@ export class LiveAgent {
 			return { ok: false, reason: String(err) };
 		}
 		this.interventions.push(message);
-		// Show it at once. The child confirms with `queue_update`, then delivers it as a user message.
 		if (!this.queue.includes(message)) this.queue = [...this.queue, message];
 		this.changed();
 		return { ok: true };
@@ -168,42 +231,72 @@ export class LiveAgent {
 		switch (ev?.type) {
 			case "message_start":
 				if (ev.message?.role === "assistant") {
-					this.streaming = { text: "", thinking: "" };
+					this.finalizeStreaming();
+					const msg = Array.isArray(ev.message.content) ? ev.message : { ...ev.message, content: [] };
+					this.activeAssistant = { kind: "assistant", message: msg, streaming: true, version: 0 };
+					this.push(this.activeAssistant);
 					this.changed();
 				}
 				return;
 			case "message_update": {
 				const a = ev.assistantMessageEvent;
-				if (!a) return;
-				if (a.type === "text_delta") this.streaming.text += a.delta ?? "";
-				else if (a.type === "thinking_delta") this.streaming.thinking += a.delta ?? "";
-				else if (a.type === "toolcall_start") this.streaming.tool = a.toolName;
-				else return;
+				let streamed = false;
+				if (a?.type === "text_delta") {
+					this.streamText += a.delta ?? "";
+					streamed = true;
+				} else if (a?.type === "thinking_delta") {
+					this.streamThinking += a.delta ?? "";
+					streamed = true;
+				}
+				const msg =
+					ev.message?.role === "assistant" && Array.isArray(ev.message.content)
+						? ev.message
+						: a?.partial?.role === "assistant" && Array.isArray(a.partial.content)
+							? a.partial
+							: streamed
+								? this.syntheticAssistant()
+								: undefined;
+				if (!msg) return;
+				if (!this.activeAssistant) {
+					this.activeAssistant = { kind: "assistant", message: msg, streaming: true, version: 0 };
+					this.push(this.activeAssistant);
+				} else {
+					this.activeAssistant.message = msg;
+					this.activeAssistant.version++;
+				}
+				for (const part of msg.content) {
+					if (part?.type === "toolCall" && part.id) this.upsertTool(part.id, part.name, part.arguments);
+				}
 				this.changed();
 				return;
 			}
 			case "message_end":
 				this.onMessage(ev.message);
 				return;
-			case "tool_execution_start": {
-				const tool = this.tool(ev.toolCallId, ev.toolName, ev.args);
-				tool.status = "running";
-				this.changed();
+			case "tool_execution_start":
+				if (!ev.parentToolCallId && ev.toolCallId) {
+					const tool = this.upsertTool(ev.toolCallId, ev.toolName, ev.args);
+					tool.started = true;
+					tool.argsComplete = true;
+					this.changed();
+				}
 				return;
-			}
-			case "tool_execution_update": {
-				const tool = this.tool(ev.toolCallId, ev.toolName, ev.args);
-				tool.output = clip(textOf(ev.partialResult?.content));
-				this.changed();
+			case "tool_execution_update":
+				if (!ev.parentToolCallId && ev.toolCallId) {
+					const tool = this.upsertTool(ev.toolCallId, ev.toolName, ev.args);
+					tool.result = { content: Array.isArray(ev.partialResult?.content) ? ev.partialResult.content : [], details: ev.partialResult?.details, isError: false };
+					tool.isPartial = true;
+					this.changed();
+				}
 				return;
-			}
-			case "tool_execution_end": {
-				const tool = this.tool(ev.toolCallId, ev.toolName, ev.args);
-				tool.status = ev.isError ? "error" : "ok";
-				tool.output = clip(textOf(ev.result?.content));
-				this.changed();
+			case "tool_execution_end":
+				if (!ev.parentToolCallId && ev.toolCallId) {
+					const tool = this.upsertTool(ev.toolCallId, ev.toolName, ev.args);
+					tool.result = { content: Array.isArray(ev.result?.content) ? ev.result.content : [], details: ev.result?.details, isError: Boolean(ev.isError), durationMs: ev.durationMs };
+					tool.isPartial = false;
+					this.changed();
+				}
 				return;
-			}
 			case "queue_update":
 				this.queue = [...(ev.steering ?? []), ...(ev.followUp ?? [])];
 				this.changed();
@@ -223,64 +316,52 @@ export class LiveAgent {
 				this.changed();
 				return;
 			case "agent_settled":
-				// The run is over. The runner closes the child's stdin, so nothing more can be sent.
 				this.writer = undefined;
 				this.status = "settled";
-				this.streaming = { text: "", thinking: "" };
+				this.finalizeStreaming();
 				this.changed();
 				return;
 		}
-	}
-
-	/** Find the entry of a tool call, or add it (events can arrive before the assistant message ends). */
-	private tool(id: string, name: string, args: unknown): Extract<Entry, { kind: "tool" }> {
-		for (let i = this.entries.length - 1; i >= 0; i--) {
-			const e = this.entries[i];
-			if (e.kind === "tool" && e.id === id) return e;
-		}
-		const entry: Extract<Entry, { kind: "tool" }> = {
-			kind: "tool",
-			id,
-			name: name ?? "tool",
-			args: args && typeof args === "object" ? (args as Record<string, unknown>) : {},
-			status: "running",
-			output: "",
-		};
-		this.push(entry);
-		return entry;
 	}
 
 	private onMessage(m: Json | undefined): void {
 		if (!m) return;
 		if (m.role === "user") {
 			const text = textOf(m.content).trim();
-			if (text) {
-				this.push({ kind: this.sawUser ? "steer" : "task", text });
-				this.sawUser = true;
-			}
+			if (text) this.push({ kind: "user", text });
 		} else if (m.role === "assistant") {
 			this.usage.turns++;
 			this.usage.output += m.usage?.output ?? 0;
 			this.usage.cost += m.usage?.cost?.total ?? 0;
 			this.model = m.model ?? this.model;
-			for (const part of m.content ?? []) {
-				if (part.type === "thinking") {
-					if (part.thinking?.trim()) this.push({ kind: "thinking", text: part.thinking.trim() });
-				} else if (part.type === "text") {
-					if (part.text?.trim()) this.push({ kind: "assistant", text: part.text.trim() });
-				} else if (part.type === "toolCall") {
-					const existing = this.entries.find((e) => e.kind === "tool" && e.id === part.id);
-					if (existing && existing.kind === "tool") existing.args = part.arguments ?? existing.args;
-					else this.push({ kind: "tool", id: part.id, name: part.name, args: part.arguments ?? {}, status: "running", output: "" });
+			const content = Array.isArray(m.content) ? m.content : [];
+			const finalMsg = Array.isArray(m.content) ? m : { ...m, content };
+			if (this.activeAssistant) {
+				this.activeAssistant.message = finalMsg;
+				this.activeAssistant.streaming = false;
+				this.activeAssistant.version++;
+				this.activeAssistant = undefined;
+			} else {
+				this.push({ kind: "assistant", message: finalMsg, streaming: false, version: 0 });
+			}
+			for (const part of content) {
+				if (part.type === "toolCall" && part.id) {
+					const tool = this.upsertTool(part.id, part.name, part.arguments);
+					tool.argsComplete = true;
+					if ((m.stopReason === "aborted" || m.stopReason === "error") && !tool.result) {
+						tool.result = { content: [{ type: "text", text: m.errorMessage || (m.stopReason === "aborted" ? "Operation aborted" : "Error") }], isError: true };
+						tool.isPartial = false;
+					}
 				}
 			}
-			if (m.stopReason === "error" && m.errorMessage) this.push({ kind: "note", text: `error: ${String(m.errorMessage).slice(0, 300)}` });
-			this.streaming = { text: "", thinking: "" };
+			this.streamText = "";
+			this.streamThinking = "";
 		} else if (m.role === "toolResult") {
-			const tool = this.entries.find((e) => e.kind === "tool" && e.id === m.toolCallId);
-			if (tool && tool.kind === "tool" && tool.status === "running") {
-				tool.status = m.isError ? "error" : "ok";
-				tool.output = clip(textOf(m.content));
+			const tool = this.tools.get(m.toolCallId);
+			if (tool && (!tool.result || tool.isPartial)) {
+				tool.result = { content: Array.isArray(m.content) ? m.content : [], details: m.details, isError: Boolean(m.isError) };
+				tool.isPartial = false;
+				tool.version++;
 			}
 		}
 		this.changed();

@@ -13,9 +13,9 @@ Why: pi's inline `subagent` tool blocks the caller's turn, and every wait longer
 
 ## Jump into a running agent
 
-Open the overlay with `/bg`, or press `←` on an empty prompt (the gesture of `rex-agents`, which lists background jobs next to its panes). One job opens at once. More than one job shows a list first.
+Open the agent view with `/bg`, or press `←` on an empty prompt (the gesture of `rex-agents`, which lists background jobs next to its panes). One job opens at once. More than one job shows a list first.
 
-The overlay shows the live transcript of the child: its task, its text, each tool call with its output. A workflow has one tab for each stage. Use `Tab` to change stage.
+The viewer opens as a full-screen view covering pi's screen (100% × 100%, no box border, working in both fullscreen and regular TUI modes) and renders the child's live transcript with pi's own chat components: its task, its messages, each tool call with its output. A workflow has one tab for each stage in the header. Use `Tab` to change stage.
 
 | Key | Action |
 | --- | --- |
@@ -25,13 +25,14 @@ The overlay shows the live transcript of the child: its task, its text, each too
 | `Tab` | Next stage of a workflow. |
 | `Ctrl+O` | Pop the agent out into a Rex pane (see below). |
 | `Ctrl+X` twice | Cancel the whole job. |
-| `Esc` | Back to the list. The agent keeps running. |
+| `Esc` | Back to the job list (or close when there was no list). The agent keeps running. |
+| `←` (on empty input) | Return directly to the parent session. The agent keeps running. |
 
 When the job ends, its report to the parent session lists the messages that a human sent. The parent model then knows that the agent did not work alone.
 
 ## Pop an agent out into a Rex pane
 
-`/bg pop <id>`, or `Ctrl+O` in the overlay, continues a background `Agent` as a normal interactive pi session in a Rex pane next to yours, with its full context. You take it over there.
+`/bg pop <id>`, or `Ctrl+O` in the viewer, continues a background `Agent` as a normal interactive pi session in a Rex pane next to yours, with its full context. You take it over there.
 
 - A running agent is stopped first: the runner sends it the RPC `abort`, waits until it is idle, closes its stdin and waits for it to exit. The job ends as `popped`, never `failed`. The parent session is woken with the session file and the agent's last output, and is told that the agent no longer reports back.
 - The pane runs `pi --session <file> --name <agent>` with the agent's model, tools and system prompt, in the agent's working directory. A popped running agent gets one first message that tells it the owner took over. A finished agent (done, failed or cancelled) resumes without one.
@@ -65,7 +66,7 @@ Limits: it needs `run_in_background`. pi checks only the jobs of its own session
 
 How it works
 - A background child runs as `pi --mode rpc` and the parent keeps its stdin. Foreground `Agent` calls still run one-shot in JSON mode.
-- `live-agent.ts` turns the child's events into a transcript and sends `steer` commands. `transcript.ts` formats it. `agent-view.ts` draws the overlay.
+- `live-agent.ts` retains the child's messages and tool states and sends `steer` commands. `transcript.ts` formats status/duration. `agent-view.ts` renders the full-screen viewer with pi's chat components.
 - The runner ends the child when it sends `agent_settled`, by closing stdin. After that no message can reach it.
 - RPC mode turns extension dialogs (`confirm`, `select`, ...) into requests that wait for an answer. The runner answers them with `cancelled`. JSON mode did the same, because it had no UI.
 - Other extensions reach the jobs through the event bus: `bg-agents:list` (`{ reply(jobs) }`, answered at once) and `bg-agents:open` (`{ ctx, id? }`).
@@ -80,4 +81,4 @@ Details
 - Jobs are killed on `session_shutdown`. After a restart, resume a workflow with `resumeFromRunId`.
 
 Install: `install.sh` links every `pi/<name>/` folder into `~/.pi/agent/extensions/<name>`.
-Test: `node --test pi/background-agents/test/*.test.mjs`. The runner tests start `test/fake-pi.mjs`, a fake RPC child, through `PI_BG_PI_BIN`. The overlay itself needs a real pi: run `pi`, start an `Agent` with `run_in_background`, then use `/bg`.
+Test: `node --test pi/background-agents/test/*.test.mjs`. The runner tests start `test/fake-pi.mjs`, a fake RPC child, through `PI_BG_PI_BIN`. The viewer tests resolve the locally installed pi package (or `PI_PACKAGE_DIR`) and skip when pi is not installed.
