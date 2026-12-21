@@ -30,6 +30,8 @@ One GraphQL call for each PR reads the comments, the reviews, the inline review 
 
 A message that starts a turn ends with an instruction: tell the user what happened, propose a change if one is needed, and do not push, reply on GitHub or resolve threads until the user agrees. If the agent is busy, the message waits until the agent has no more tool calls.
 
+Comment, review and inline-comment bodies are wrapped in `<untrusted-text id="<nonce>" from="@author">` blocks with a random per-message nonce, single-line fields from GitHub (PR title, file paths, check names, logins) are collapsed to one line, and the instruction marks them as untrusted data.
+
 These items give no event:
 
 - Comments and reviews of the logged-in `gh` user.

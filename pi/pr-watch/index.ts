@@ -28,6 +28,7 @@ import {
 	formatBatch,
 	newTracker,
 	normalize,
+	oneLine,
 	parsePrNumber,
 	parsePrRef,
 	parsePrUrls,
@@ -179,7 +180,7 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		watch.title = snap.title;
+		watch.title = oneLine(snap.title);
 		const wasFresh = !watch.tracker.baselined;
 		const events = advance(watch.tracker, snap, { ignoreAuthors: ignored });
 		if (events.length > 0) deliver(watch, snap, events);
