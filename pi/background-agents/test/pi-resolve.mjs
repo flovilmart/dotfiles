@@ -54,7 +54,7 @@ export function registerPiResolver(piDir) {
   registerHooks({
     resolve(specifier, context, nextResolve) {
       if (specifier === PKG) return { url: entry, shortCircuit: true }
-      if (specifier.startsWith('@earendil-works/')) return nextResolve(specifier, { ...context, parentURL: anchor })
+      if (specifier.startsWith('@earendil-works/') || specifier === 'typebox') return nextResolve(specifier, { ...context, parentURL: anchor })
       return nextResolve(specifier, context)
     },
   })

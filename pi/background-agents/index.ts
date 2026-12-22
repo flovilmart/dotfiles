@@ -412,6 +412,14 @@ export default function (pi: ExtensionAPI) {
 			const agents = discoverAgents(ctx.cwd, "user").agents;
 			const defaults = dispatchDefaults(ctx);
 			const name = path.basename(scriptPath, ".js");
+			if (params.resumeFromRunId !== undefined) {
+				if (!/^[\w-]+$/.test(params.resumeFromRunId)) {
+					return { content: [{ type: "text", text: 'resumeFromRunId must contain only letters, digits, "_" and "-"' }], details: {}, isError: true };
+				}
+				if (jobs.get(params.resumeFromRunId)?.status === "running") {
+					return { content: [{ type: "text", text: `Run ${params.resumeFromRunId} is still running. Wait for it, or cancel it, before you resume it.` }], details: {}, isError: true };
+				}
+			}
 			const runId = params.resumeFromRunId ?? shortId("wf");
 			const job = newJob("workflow", name, runId);
 			const cacheFile = path.join(job.dir, "stages.json");
