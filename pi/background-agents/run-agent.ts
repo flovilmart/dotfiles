@@ -1,6 +1,6 @@
 /** Spawns one `pi` process as a sub-agent (JSON event stream) and collects its result. */
 
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -92,6 +92,35 @@ function lastAssistantText(messages: Msg[]): string {
 	return "";
 }
 
+type KillableProc = Pick<ChildProcess, "pid" | "exitCode" | "signalCode" | "kill">;
+export type RunningChild = { proc: KillableProc; poppedOut: () => boolean };
+
+/** Signal the child's process group (pgid = pid when detached), falling back to the child alone. */
+export function killGroup(proc: KillableProc, signal: NodeJS.Signals): void {
+	if (proc.pid && proc.pid > 0) {
+		try { process.kill(-proc.pid, signal); return; } catch {}
+	}
+	try { proc.kill(signal); } catch {}
+}
+
+/** SIGKILL every still-running, non-popped child group; registered on process exit so orphans die with pi. */
+export function killRunningChildren(children: Iterable<RunningChild>, kill = killGroup): void {
+	for (const c of children) {
+		if (!c.poppedOut() && c.proc.exitCode == null && c.proc.signalCode == null) kill(c.proc, "SIGKILL");
+	}
+}
+
+const runningChildren = new Set<RunningChild>();
+let exitHookRegistered = false;
+function trackChild(child: RunningChild): () => void {
+	if (!exitHookRegistered) {
+		exitHookRegistered = true;
+		process.once("exit", () => killRunningChildren(runningChildren));
+	}
+	runningChildren.add(child);
+	return () => { runningChildren.delete(child); };
+}
+
 export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRunResult> {
 	const started = Date.now();
 	const live = options.live;
@@ -127,9 +156,11 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 		const proc = spawn(inv.command, inv.args, {
 			cwd: options.cwd,
 			shell: false,
+			detached: true,
 			stdio: [live ? "pipe" : "ignore", "pipe", "pipe"],
 			env: { ...process.env, PI_BG_AGENTS_CHILD: "1" },
 		});
+		const untrack = trackChild({ proc, poppedOut: () => poppedOut });
 		let buffer = "";
 		const bashStarts = new Map<string, { at: number; command: string }>();
 
@@ -141,7 +172,7 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 			if (!proc.stdin || proc.stdin.destroyed || proc.stdin.writableEnded) return;
 			proc.stdin.end();
 			const t = setTimeout(() => {
-				if (proc.exitCode === null) proc.kill("SIGTERM");
+				if (proc.exitCode === null && proc.signalCode === null) killGroup(proc, "SIGTERM");
 			}, 10_000);
 			t.unref();
 			proc.on("close", () => clearTimeout(t));
@@ -233,19 +264,24 @@ export async function runAgentProcess(options: AgentRunOptions): Promise<AgentRu
 			stderr += d.toString();
 		});
 		proc.on("close", (code) => {
+			untrack();
 			if (buffer.trim()) handle(buffer);
 			resolve(code ?? 0);
 		});
 		proc.on("error", (err) => {
+			untrack();
 			stderr += String(err);
 			resolve(1);
 		});
 
 		const kill = () => {
-			proc.kill("SIGTERM");
-			setTimeout(() => {
-				if (proc.exitCode === null) proc.kill("SIGKILL");
+			if (poppedOut || proc.exitCode !== null || proc.signalCode !== null) return;
+			killGroup(proc, "SIGTERM");
+			const t = setTimeout(() => {
+				if (proc.exitCode === null && proc.signalCode === null && !poppedOut) killGroup(proc, "SIGKILL");
 			}, 5000);
+			t.unref();
+			proc.on("close", () => clearTimeout(t));
 		};
 		if (options.signal) {
 			const onAbort = () => {
