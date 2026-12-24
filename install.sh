@@ -67,6 +67,9 @@ pi() {
 		[ "$name" = "rex" ] && continue
 		ln -sfn "$skill_dir" ${HOME}/.pi/agent/skills/"$name"
 	done
+	# Our pi extensions live in flovilmart/pi-fleet (extensions/). Clone it next to
+	# this repo or set PI_FLEET_DIR.
+	pi_fleet="${PI_FLEET_DIR:-$(pwd)/../pi-fleet}"
 	# Sub-agents: pi has no native sub-agent concept, so wire the shipped "subagent"
 	# example extension and expose the dotclaude agent defs to it. The extension reads
 	# ~/.pi/agent/agents/*.md, whose frontmatter matches the Claude agent format.
@@ -76,31 +79,19 @@ pi() {
 		ln -sfn "$pi_pkg/examples/extensions/subagent/index.ts" ${HOME}/.pi/agent/extensions/subagent/index.ts
 		# index.ts imports "./agents.ts"; use our vendored copy that treats
 		# `model: inherit` as "inherit parent model" instead of a model pattern.
-		ln -sfn $(pwd)/pi/lib/agents.ts ${HOME}/.pi/agent/extensions/subagent/agents.ts
+		ln -sfn "$pi_fleet/extensions/lib/agents.ts" ${HOME}/.pi/agent/extensions/subagent/agents.ts
 	else
 		echo "pi: subagent example not found; skipping sub-agent wiring" >&2
 	fi
-	# Our own extensions: every pi/<name>/ holding an index.ts is linked whole
-	# (rex-agents: Rex-pane sub-agents; background-agents: non-blocking Agent and
-	# Workflow tools). pi/lib is the shared loader they import as ../lib/agents.ts.
-	ln -sfn $(pwd)/pi/lib ${HOME}/.pi/agent/extensions/lib
-	for dir in $(pwd)/pi/*/; do
-		name=$(basename "$dir")
-		[ -f "$dir/index.ts" ] || continue
-		target=${HOME}/.pi/agent/extensions/$name
-		[ -d "$target" ] && [ ! -L "$target" ] && rm -rf "$target"
-		ln -sfn "${dir%/}" "$target"
-	done
-	# Permission policy for @gotgenes/pi-permission-system (see pi/permission-system/README.md).
-	# Link the file only: the logs/ folder next to it holds the bash commands that ran and stays
-	# out of the repo. The package saves its own settings by renaming a temp file over config.json,
-	# which turns the link into a plain copy. Keep that copy, then link again.
-	perm_dir=${HOME}/.pi/agent/extensions/pi-permission-system
-	mkdir -p "$perm_dir"
-	if [ -f "$perm_dir/config.json" ] && [ ! -L "$perm_dir/config.json" ]; then
-		mv "$perm_dir/config.json" "$perm_dir/config.json.pre-dotfiles.$(date +%Y%m%d%H%M%S)"
+	# Our own extensions (rex-agents: Rex-pane sub-agents; background-agents:
+	# non-blocking Agent and Workflow tools; ...) moved to flovilmart/pi-fleet.
+	# Its install.sh links every extensions/<name>/ holding an index.ts whole, plus
+	# lib/ (the shared ../lib/agents.ts loader) and the permission-system config.
+	if [ -f "$pi_fleet/install.sh" ]; then
+		"$pi_fleet/install.sh"
+	else
+		echo "pi: pi-fleet not found at $pi_fleet (set PI_FLEET_DIR); skipping extension links" >&2
 	fi
-	ln -sfn $(pwd)/pi/permission-system/config.jsonc "$perm_dir/config.json"
 	for f in ${HOME}/.claude/agents/*.md; do
 		[ -e "$f" ] || continue
 		ln -sfn "$f" ${HOME}/.pi/agent/agents/"$(basename "$f")"
